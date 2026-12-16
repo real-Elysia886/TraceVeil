@@ -48,6 +48,11 @@ jobs:
           from pathlib import Path
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
               stream.write(f"PYTHONPATH={Path.cwd() / 'src'}{os.pathsep}{Path.cwd() / 'tests'}\n")
+              if os.name == "nt":
+                  # Avoid the runner profile's 8.3 TEMP alias in path assertions.
+                  temp_root = Path(os.environ["RUNNER_TEMP"]).resolve() / "traceveil-tests"
+                  temp_root.mkdir(parents=True, exist_ok=True)
+                  stream.write(f"TEMP={temp_root}\nTMP={temp_root}\n")
 
       - name: Validate the V2 task graph
         run: python scripts/v2_tasks.py check
