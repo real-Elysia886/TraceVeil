@@ -1,0 +1,59 @@
+{
+  "format": "traceveil-v2-report-v1",
+  "version": 1,
+  "mode": "audit",
+  "profile": "request",
+  "exit_code": 3,
+  "sections": {
+    "privacy": {
+      "name": "privacy",
+      "status": "pass",
+      "reason_codes": [
+        "zero_residuals"
+      ],
+      "checked_count": 6,
+      "issue_count": 0
+    },
+    "utility": {
+      "name": "utility",
+      "status": "review",
+      "reason_codes": [
+        "unsupported_candidate_format"
+      ],
+      "checked_count": 0,
+      "issue_count": 1
+    },
+    "coverage": {
+      "name": "coverage",
+      "status": "review",
+      "reason_codes": [
+        "unsupported_candidate_format"
+      ],
+      "checked_count": 4,
+      "issue_count": 1
+    }
+  },
+  "metrics": {
+    "source_count": 2,
+    "parsed_records": 4,
+    "effective_entities": 6,
+    "comparable_links": 0,
+    "uncovered_segments": 0,
+    "applicable_queries": 0
+  },
+  "issue_count": 2,
+  "limited": false,
+  "issues": [
+    {
+      "code": "unsupported_candidate_format",
+      "section": "coverage",
+      "severity": "review"
+    },
+    {
+      "code": "unsupported_candidate_format",
+      "section": "utility",
+      "severity": "review"
+    }
+  ],
+  "synthetic_demo": true
+}

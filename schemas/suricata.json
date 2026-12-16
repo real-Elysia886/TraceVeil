@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "namespaces": {
+    "ip": {
+      "fields": [
+        "src_ip",
+        "dest_ip"
+      ]
+    }
+  },
+  "preserve_fields": [
+    "timestamp",
+    "event_type",
+    "proto",
+    "src_port",
+    "dest_port",
+    "flow_id",
+    "alert.signature_id"
+  ],
+  "scan_text_fields": [
+    "alert.signature"
+  ],
+  "links": [
+    {
+      "name": "network_flow",
+      "fields": [
+        "src_ip",
+        "src_port",
+        "dest_ip",
+        "dest_port",
+        "proto"
+      ]
+    }
+  ]
+}

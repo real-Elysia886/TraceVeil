@@ -1,0 +1,35 @@
+{
+  "version": "traceveil-case504-truth-v1",
+  "synthetic": true,
+  "source_order": [
+    {"source": 1, "role": "gateway", "file": "gateway.jsonl", "noid_file": "gateway_noid.jsonl", "record_count": 2},
+    {"source": 2, "role": "app", "file": "app.jsonl", "noid_file": "app_noid.jsonl", "record_count": 2}
+  ],
+  "record_labels": [
+    {"source": 1, "record": 1, "label": "G1"},
+    {"source": 1, "record": 2, "label": "G2"},
+    {"source": 2, "record": 1, "label": "A1"},
+    {"source": 2, "record": 2, "label": "A2"}
+  ],
+  "annotations": [
+    {"source": 1, "record": 1, "field": "request_id", "category": "request_identifier", "value": "r-17"},
+    {"source": 1, "record": 1, "field": "status", "category": "status_code", "value": 504},
+    {"source": 1, "record": 1, "field": "authorization", "category": "credential", "value": "DEMO_ONLY_NOT_A_CREDENTIAL"},
+    {"source": 1, "record": 2, "field": "request_id", "category": "request_identifier", "value": "r-28"},
+    {"source": 1, "record": 2, "field": "status", "category": "status_code", "value": 200},
+    {"source": 2, "record": 1, "field": "req", "category": "request_identifier", "value": "r-17"},
+    {"source": 2, "record": 1, "field": "event", "category": "exception_type", "value": "TimeoutError"},
+    {"source": 2, "record": 1, "field": "line", "category": "line_number", "value": 42},
+    {"source": 2, "record": 1, "field": "file", "category": "local_path", "value": "/home/demo_user/shop/client.py"},
+    {"source": 2, "record": 2, "field": "req", "category": "request_identifier", "value": "r-28"},
+    {"source": 2, "record": 2, "field": "event", "category": "exception_type", "value": "RetryOK"},
+    {"source": 2, "record": 2, "field": "line", "category": "line_number", "value": 88}
+  ],
+  "privacy_test_values": {
+    "credential": ["DEMO_ONLY_NOT_A_CREDENTIAL"],
+    "request_identifier": ["r-17", "r-28"],
+    "username": ["demo_user"],
+    "local_path": ["/home/demo_user/shop/client.py"]
+  },
+  "expected_answers": [["G1", "A1", "TimeoutError", 42]]
+}

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "traceveil"
+version = "0.1.0"
+description = "Audit correlation integrity when security logs are pseudonymized"
+requires-python = ">=3.11"
+dependencies = []
+license = "MIT"
+license-files = ["LICENSE"]
+readme = "README.md"
+
+[project.scripts]
+traceveil = "traceveil.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"traceveil.v2" = [
+    "data/*.jsonl",
+    "data/*.md",
+    "data/case504/*.json",
+    "data/case504/*.jsonl",
+    "data/report_examples/*.json",
+]
+
+[tool.setuptools.data-files]
+"share/traceveil/schemas" = ["schemas/*.json"]
+"share/traceveil/examples" = ["examples/*.jsonl"]

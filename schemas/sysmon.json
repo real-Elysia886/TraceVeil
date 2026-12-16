@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "namespaces": {
+    "host": {
+      "fields": [
+        "Computer"
+      ]
+    },
+    "process": {
+      "fields": [
+        "ProcessGuid",
+        "ParentProcessGuid"
+      ]
+    },
+    "user": {
+      "fields": [
+        "User"
+      ]
+    },
+    "session": {
+      "fields": [
+        "LogonGuid"
+      ]
+    },
+    "ip": {
+      "fields": [
+        "SourceIp",
+        "DestinationIp"
+      ]
+    }
+  },
+  "preserve_fields": [
+    "EventRecordID",
+    "EventID",
+    "SourcePort",
+    "DestinationPort",
+    "Protocol"
+  ],
+  "scan_text_fields": [
+    "CommandLine"
+  ],
+  "links": [
+    {
+      "name": "process_parent",
+      "fields": [
+        "Computer",
+        "ProcessGuid",
+        "ParentProcessGuid"
+      ]
+    },
+    {
+      "name": "session_membership",
+      "fields": [
+        "Computer",
+        "User",
+        "LogonGuid"
+      ]
+    },
+    {
+      "name": "network_flow",
+      "fields": [
+        "SourceIp",
+        "SourcePort",
+        "DestinationIp",
+        "DestinationPort",
+        "Protocol"
+      ]
+    }
+  ]
+}

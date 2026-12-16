@@ -1,0 +1,69 @@
+name: TraceVeil CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
+
+jobs:
+  regression:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Prepare packaging tools for offline build tests
+        run: python -m pip install "setuptools>=77.0.3" wheel build
+
+      - name: Configure source imports
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
+              stream.write(f"PYTHONPATH={Path.cwd() / 'src'}{os.pathsep}{Path.cwd() / 'tests'}\n")
+
+      - name: Validate the V2 task graph
+        run: python scripts/v2_tasks.py check
+
+      - name: Run the complete regression suite
+        run: python -m unittest discover -s tests -q
+
+      - name: Run local-equivalent regression and synthetic smoke
+        if: ${{ !cancelled() }}
+        run: python scripts/ci_local.py --summary-out ci-summary.json
+
+      - name: Upload synthetic CI summary
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-summary-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ci-summary.json
+          if-no-files-found: warn
+          retention-days: 14

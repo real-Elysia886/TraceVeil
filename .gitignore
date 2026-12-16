@@ -1,0 +1,45 @@
+# Local coordination state and conversation archives
+.concord/
+.agents/
+.cline/
+.codex/
+.cursor/
+.kiro/
+.claude/
+CLAUDE.md
+.github/copilot-instructions.md
+collaboration/
+research/
+docs/v2/launcher.zh-CN.md
+
+# Python caches, environments, and generated packages
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+*.spec
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+
+# Local build outputs and verification reports
+artifacts/
+ci-summary*.json
+share.md
+traceback-share.md
+
+# Local credentials and machine settings
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
