@@ -6,6 +6,45 @@ import sys
 from pathlib import Path
 
 from .core import TraceVeilError, load_schema, transform, verify
+from .v2.contracts import LocalDiagnosticQuery, QueryKind
+
+
+def _valid_module_name(value):
+    return bool(value) and all(part.isidentifier() for part in value.split("."))
+
+
+def _local_query(args):
+    kind = QueryKind(args.query or "http_status")
+    return LocalDiagnosticQuery(
+        kind=kind,
+        status_filter=args.status,
+        allowed_modules=frozenset(args.allow_module),
+    )
+
+
+def _validate_local_query_args(args, *, audit=False):
+    statuses = args.status or []
+    if len(statuses) > 1:
+        raise TraceVeilError("invalid_status_filter")
+    status = statuses[0] if statuses else None
+    args.status = status
+    if status is not None and not 100 <= status <= 599:
+        raise TraceVeilError("invalid_status_filter")
+    if args.query == "http_status" and args.status is None:
+        raise TraceVeilError("invalid_status_filter")
+    if args.query == "missing_module" and args.status is not None:
+        raise TraceVeilError("incompatible_query_fields")
+    if args.query == "default" and (args.status is not None or args.allow_module):
+        raise TraceVeilError("incompatible_query_fields")
+    if any(not _valid_module_name(name) for name in args.allow_module):
+        raise TraceVeilError("invalid_allowed_modules")
+    if args.allow_module and args.status is not None:
+        raise TraceVeilError("incompatible_query_fields")
+    if args.query == "missing_module" and not args.allow_module and args.command == "prepare":
+        pass
+    if args.query is None and args.status is None:
+        args.query = "missing_module" if args.allow_module else "default"
+
 
 MAX_SCHEMA_BYTES = 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
@@ -114,11 +153,23 @@ def _parser():
     prepare.add_argument("--format", choices=("markdown", "jsonl"), default="markdown")
     prepare.add_argument("--out", help="Exclusively create a new file with the verified candidate bytes.")
     prepare.add_argument("--question", default="")
+    prepare.add_argument("--query", choices=("default", "http_status", "missing_module"), default=None)
+    prepare.add_argument("--status", type=int, action="append", default=[])
+    prepare.add_argument("--allow-module", action="append", default=[])
     audit = commands.add_parser("audit", help="Independently verify a candidate against explicitly selected local sources.")
     audit.add_argument("--source", action="append", default=[], help="Explicit source path; repeat for multiple sources.")
     audit.add_argument("--kind", action="append", default=[], help="Source kind; repeat once per source or supply one kind for all.")
     audit.add_argument("--candidate", action="append", required=True, help="One candidate path, or '-' for standard input.")
     audit.add_argument("--profile", action="append", default=[], help="Optional profile: request, traceback, terminal, mixed, or demo_504.")
+    audit.add_argument("--query", choices=("default", "http_status", "missing_module"), default=None)
+    audit.add_argument("--status", type=int, action="append", default=[])
+    audit.add_argument("--allow-module", action="append", default=[])
+    audit.add_argument(
+        "--external-map",
+        choices=("auto", "none", "external-jsonl-v1", "external-bundle-v1"),
+        default="auto",
+    )
+    audit.add_argument("--credential-out", help="Exclusively write local audit provenance JSON.")
     bench = commands.add_parser("bench", help="Run the offline synthetic A-E benchmark (dev default; release locked).")
     bench.add_argument("--suite", choices=("dev", "validation", "release"), default="dev")
     bench.add_argument("--seed", type=int, default=20261216)
@@ -169,6 +220,7 @@ def main(argv=None):
             from .v2.safe_io import ensure_output_not_input, write_exclusive_bytes
             from .v2.service import prepare_candidate
 
+            _validate_local_query_args(args)
             source_paths = list(args.source) if args.source else ["-"]
             kind_names = {
                 "request-jsonl": InputKind.REQUEST_JSONL,
@@ -193,6 +245,11 @@ def main(argv=None):
             else:
                 raise TraceVeilError("invalid_arguments")
 
+            if (args.query == "http_status" or args.status is not None) and InputKind.REQUEST_JSONL not in selected_kinds:
+                raise TraceVeilError("incompatible_query_fields")
+            if (args.query == "missing_module" or args.allow_module) and InputKind.PYTHON_TRACEBACK not in selected_kinds:
+                raise TraceVeilError("incompatible_query_fields")
+
             requests = [
                 stdin_input(declared_kind=kind) if path == "-"
                 else file_input(path, declared_kind=kind)
@@ -206,6 +263,7 @@ def main(argv=None):
             envelope = EnvelopeFormat.MARKDOWN if args.format == "markdown" else EnvelopeFormat.JSONL
             outcome = prepare_candidate(
                 sources, envelope_format=envelope, question=args.question,
+                query=None if args.query == "default" and args.status is None and not args.allow_module else _local_query(args),
             )
             if args.out is not None and outcome.exit_code == 0 and outcome.snapshot is not None:
                 ensure_output_not_input(args.out, source_paths)
@@ -215,8 +273,10 @@ def main(argv=None):
         if args.command == "audit":
             from .v2.contracts import InputKind, MAX_CANDIDATE_BYTES, SUPPORTED_PROFILES
             from .v2.ingest import file_input, read_sources, stdin_input
+            from .v2.safe_io import ensure_output_not_input, write_exclusive_bytes
             from .v2.service import audit_candidate
 
+            _validate_local_query_args(args, audit=True)
             source_paths = list(args.source)
             if not source_paths or len(args.candidate) != 1 or len(args.profile) > 1:
                 raise TraceVeilError("invalid_arguments")
@@ -251,6 +311,14 @@ def main(argv=None):
             profile = args.profile[0] if args.profile else None
             if profile is not None and profile not in SUPPORTED_PROFILES:
                 raise TraceVeilError("invalid_arguments")
+            if (args.query == "http_status" or args.status is not None) and profile not in (None, "request", "mixed", "demo_504"):
+                raise TraceVeilError("incompatible_query_fields")
+            if (args.query == "http_status" or args.status is not None) and InputKind.REQUEST_JSONL not in selected_kinds:
+                raise TraceVeilError("incompatible_query_fields")
+            if (args.query == "missing_module" or args.allow_module) and InputKind.PYTHON_TRACEBACK not in selected_kinds:
+                raise TraceVeilError("incompatible_query_fields")
+            if (args.query == "missing_module" or args.allow_module) and profile is not None and profile not in ("traceback", "mixed"):
+                raise TraceVeilError("incompatible_query_fields")
 
             requests = [
                 stdin_input(declared_kind=kind) if path == "-"
@@ -276,7 +344,18 @@ def main(argv=None):
             if type(candidate_bytes) is not bytes:
                 raise TraceVeilError("candidate_read_error") from None
 
-            outcome = audit_candidate(sources, candidate_bytes, profile=profile)
+            outcome = audit_candidate(
+                sources, candidate_bytes, profile=profile,
+                query=None if args.query == "default" and args.status is None and not args.allow_module else _local_query(args),
+                external_mapping=args.external_map,
+                evidence_source="user_supplied_candidate",
+            )
+            if args.credential_out is not None:
+                ensure_output_not_input(args.credential_out, [*source_paths, candidate_path])
+                credential_bytes = (
+                    json.dumps(outcome.to_local_credential(), ensure_ascii=True, indent=2) + "\n"
+                ).encode("utf-8")
+                write_exclusive_bytes(args.credential_out, credential_bytes)
             sys.stdout.write(outcome.report.to_public_json(indent=2))
             return int(outcome.report.exit_code)
         if args.command == "bench":

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import random
+from collections.abc import Sequence
 from typing import Any
 
 from .bench_families_core import _SourceBuilder
@@ -103,7 +104,8 @@ def _gen_term_ansi(index: int, rng: random.Random, seed: int) -> GroundTruthCase
     b.text(f"\x1b[31mERROR\x1b[0m\t合成告警🙂\tstatus={status} error={err} line={line_no}\r\n")
     b.text("path=")
     b.marked(path_pref, "path_prefix")
-    b.text("client.py\tpassword=")
+    b.marked("client.py", "filename")
+    b.text("\tpassword=")
     b.marked(pwd, "credential")
     b.text("\r\n")
 
@@ -193,7 +195,8 @@ def _gen_insuff_truncated(index: int, rng: random.Random, seed: int) -> GroundTr
     b = _SourceBuilder(1)
     b.text('Traceback (most recent call last):\n  File "')
     b.marked(pref, "path_prefix")
-    b.text(f'worker.py", line {15 + index}, in run_job\n')
+    b.marked("worker.py", "filename")
+    b.text(f'", line {15 + index}, in run_job\n')
     b.text("    execute_step()\n")
     # Deliberately truncated before terminal exception line.
 
@@ -254,16 +257,33 @@ _EXTRA_GENERATORS = {
 def generate_terminal_and_insufficient_families(
     *,
     seed: int = 20261216,
+    splits: Sequence[str] | None = None,
 ) -> tuple[GroundTruthCase, ...]:
     """Deterministically generate all 60 terminal & insufficient-evidence cases (6 families x 10)."""
     if type(seed) is not int:
         raise BenchSpecError("invalid_seed")
+    if splits is None:
+        selected_splits = frozenset({"dev", "validation", "frozen"})
+    else:
+        if isinstance(splits, (str, bytes)):
+            raise BenchSpecError("invalid_splits")
+        try:
+            selected_splits = frozenset(splits)
+        except TypeError:
+            raise BenchSpecError("invalid_splits") from None
+        if not selected_splits or any(
+            type(split) is not str or split not in {"dev", "validation", "frozen"}
+            for split in selected_splits
+        ):
+            raise BenchSpecError("invalid_splits")
     manifest = default_bench_manifest()
     fam_specs = {f.family_id: f for f in manifest.families}
 
     cases: list[GroundTruthCase] = []
     for family_id in EXTRA_FAMILY_IDS:
         spec = fam_specs[family_id]
+        if spec.split not in selected_splits:
+            continue
         gen_fn = _EXTRA_GENERATORS[family_id]
         fam_rng = random.Random(f"{seed}:{family_id}:{spec.seed}")
         for idx in range(spec.case_count):

@@ -338,8 +338,96 @@ def resolve_policy(
     *,
     manual_annotations: Sequence[ManualAnnotation] = (),
     source_lengths: Mapping[int | tuple[int, int], int] | None = None,
+    _include_decisions: bool = True,
 ) -> PolicyPlan:
     """Resolve findings and manual annotations into an order-invariant non-overlapping plan."""
+    if not manual_annotations:
+        # A large share of normal requests has independent, non-overlapping
+        # findings. Validate that shape once and construct its one-item
+        # decisions directly, while leaving every uncertain case to the full
+        # component resolver below.
+        fast_findings = tuple(findings)
+        if not fast_findings:
+            return PolicyPlan(
+                status=SectionStatus.PASS,
+                decisions=(),
+                issues=(),
+                reason_codes=("policy_resolved",),
+            )
+
+        ordered: list[tuple[int, int, int, int, Finding]] = []
+        fast_path = True
+        for finding in fast_findings:
+            location = finding.location
+            span = location.span
+            if span is None or finding.suggested_action is PolicyAction.REVIEW:
+                fast_path = False
+                break
+            limit = _bounds_for(location.source, location.record, source_lengths)
+            if limit is not None and span.end > limit:
+                fast_path = False
+                break
+            ordered.append((location.source, location.record, span.start, span.end, finding))
+
+        if fast_path:
+            ordered.sort(key=lambda item: (item[0], item[1], item[2]))
+            previous_key: tuple[int, int] | None = None
+            maximum_end = -1
+            for source, record, start, end, _finding in ordered:
+                key = (source, record)
+                if key != previous_key:
+                    previous_key = key
+                    maximum_end = end
+                elif start < maximum_end:
+                    # Track the farthest end, not merely the preceding span's
+                    # end, so nested intervals also force the general resolver.
+                    fast_path = False
+                    break
+                else:
+                    maximum_end = max(maximum_end, end)
+
+        if fast_path:
+            if not _include_decisions:
+                return PolicyPlan(
+                    status=SectionStatus.PASS,
+                    decisions=(),
+                    issues=(),
+                    reason_codes=("policy_resolved",),
+                )
+            decisions: list[Decision] = []
+            for index, (source, record, start, end, finding) in enumerate(ordered, 1):
+                original_location = finding.location
+                # _resolve_component always normalizes the public span and
+                # discards parser-only raw offsets, even for singleton items.
+                location = Location(
+                    source=source,
+                    record=record,
+                    line=original_location.line,
+                    span=TextSpan(start=start, end=end),
+                )
+                decisions.append(
+                    Decision(
+                        decision_id=f"DEC-{source}-{record}-{index:04d}",
+                        location=location,
+                        action=finding.suggested_action,
+                        category=finding.category,
+                        rule_ids=(finding.rule_id,),
+                        reason_code=f"auto_{finding.suggested_action}",
+                        manual=False,
+                    )
+                )
+            return PolicyPlan(
+                status=SectionStatus.PASS,
+                decisions=tuple(decisions),
+                issues=(),
+                reason_codes=("policy_resolved",),
+            )
+
+        # Reuse the exact materialized sequence in the original path. This
+        # also preserves behavior for iterable inputs supplied despite the
+        # Sequence annotation.
+        findings = fast_findings
+
     issues: list[IssueRef] = []
     auto_items: list[_SpanItem] = []
 
@@ -526,18 +614,19 @@ def resolve_policy(
 
         for comp in components:
             loc, action, cat, rule_ids, reason_code, is_manual = _resolve_component(comp, issues)
-            decision_counter += 1
-            decisions.append(
-                Decision(
-                    decision_id=f"DEC-{loc.source}-{loc.record}-{decision_counter:04d}",
-                    location=loc,
-                    action=action,
-                    category=cat,
-                    rule_ids=rule_ids,
-                    reason_code=reason_code,
-                    manual=is_manual,
+            if _include_decisions:
+                decision_counter += 1
+                decisions.append(
+                    Decision(
+                        decision_id=f"DEC-{loc.source}-{loc.record}-{decision_counter:04d}",
+                        location=loc,
+                        action=action,
+                        category=cat,
+                        rule_ids=rule_ids,
+                        reason_code=reason_code,
+                        manual=is_manual,
+                    )
                 )
-            )
 
     # Sort issues deterministically so permutation invariance holds for issues too!
     issues.sort(

@@ -249,6 +249,36 @@ def _find_copy_button(root: Any) -> Any | None:
     return _walk(root)
 
 
+def _find_button_by_text(root: Any, text: str) -> Any | None:
+    def _walk(widget: Any) -> Any | None:
+        if widget.winfo_class() in ("TButton", "Button"):
+            try:
+                if str(widget.cget("text")) == text:
+                    return widget
+            except Exception:
+                pass
+        for child in widget.winfo_children():
+            found = _walk(child)
+            if found is not None:
+                return found
+        return None
+
+    return _walk(root)
+
+
+def _find_entry_widgets(root: Any) -> list[Any]:
+    out: list[Any] = []
+
+    def _walk(widget: Any) -> None:
+        if widget.winfo_class() in ("TEntry", "Entry"):
+            out.append(widget)
+        for child in widget.winfo_children():
+            _walk(child)
+
+    _walk(root)
+    return out
+
+
 def _find_text_widgets(root: Any) -> list[Any]:
     out: list[Any] = []
 
@@ -344,11 +374,21 @@ def run_desktop_entrypoint(argv: Sequence[str] | None = None) -> int:
         tk_window_created = bool(root.winfo_exists()) and str(root.winfo_class()) == "Tk"  # type: ignore[attr-defined]
         window_title = str(root.title())  # type: ignore[attr-defined]
         copy_btn = _find_copy_button(root)
+        save_btn = _find_button_by_text(root, "另存已验文件")
+        retry_btn = _find_button_by_text(root, "重试上次导出")
+        load_btn = _find_button_by_text(root, "加载 504 合成示例")
+        clear_btn = _find_button_by_text(root, "清空")
+        entries = _find_entry_widgets(root)
         text_widgets = _find_text_widgets(root)
         initial_copy_disabled = _button_is_disabled(copy_btn)
+        initial_save_disabled = _button_is_disabled(save_btn)
+        initial_retry_disabled = _button_is_disabled(retry_btn)
 
         # Step 1: Load bundled synthetic 504 demo offline (without source repo).
-        loaded = controller.load_demo(run_verify=True)
+        if load_btn is None:
+            raise RuntimeError("load_demo_button_missing")
+        load_btn.invoke()
+        loaded = controller.state
         root.update()  # type: ignore[attr-defined]
         preview_widget_text = (
             str(text_widgets[-1].get("1.0", "end-1c")) if text_widgets else ""
@@ -372,18 +412,27 @@ def run_desktop_entrypoint(argv: Sequence[str] | None = None) -> int:
 
         # Step 2: Mutate question -> verify revision invalidation disables export & Tk button.
         rev_before = loaded.input_revision
-        invalidated = controller.edit_question("验证真机窗口修订失效与按钮置灰")
+        if not entries:
+            raise RuntimeError("question_entry_missing")
+        entries[0].delete(0, "end")
+        entries[0].insert(0, "验证真机窗口修订失效与按钮置灰")
+        invalidated = controller.state
         root.update()  # type: ignore[attr-defined]
         revision_invalidation_verified = (
             invalidated.input_revision > rev_before
             and not invalidated.can_copy
             and not invalidated.can_save
             and _button_is_disabled(copy_btn)
+            and _button_is_disabled(save_btn)
+            and _button_is_disabled(retry_btn)
         )
         texts_after_edit = _collect_tk_visible_texts(root)
 
         # Step 3: Clear all state -> verify empty preview & disabled export.
-        cleared = controller.clear()
+        if clear_btn is None:
+            raise RuntimeError("clear_button_missing")
+        clear_btn.invoke()
+        cleared = controller.state
         root.update()  # type: ignore[attr-defined]
         preview_after_clear = (
             str(text_widgets[-1].get("1.0", "end-1c")) if text_widgets else ""
@@ -408,6 +457,8 @@ def run_desktop_entrypoint(argv: Sequence[str] | None = None) -> int:
         ok = bool(
             tk_window_created
             and initial_copy_disabled
+            and initial_save_disabled
+            and initial_retry_disabled
             and demo_loaded_offline
             and preview_populated
             and revision_invalidation_verified
@@ -427,6 +478,8 @@ def run_desktop_entrypoint(argv: Sequence[str] | None = None) -> int:
             "tk_window_created": tk_window_created,
             "window_title": window_title,
             "initial_copy_disabled": initial_copy_disabled,
+            "initial_save_disabled": initial_save_disabled,
+            "initial_retry_disabled": initial_retry_disabled,
             "demo_loaded_offline": demo_loaded_offline,
             "preview_populated": preview_populated,
             "preview_bytes": len(loaded.preview_text.encode("utf-8")),

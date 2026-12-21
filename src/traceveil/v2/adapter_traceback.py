@@ -46,6 +46,7 @@ _EXCEPTION_RE = re.compile(
     r"^(?P<exc>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
     r"(?::(?P<msg>.*))?$"
 )
+MAX_EXPANDED_REPEAT_FRAMES = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +218,7 @@ def parse_python_traceback(
     chain_index = -1
     frame_index_in_chain = 0
     pending_relation = "primary"
+    pending_connector_line: int | None = None
     record_counter = 0
     last_frame: TracebackFrame | None = None
     saw_any_traceback = False
@@ -230,6 +232,24 @@ def parse_python_traceback(
         if not line.strip():
             idx += 1
             continue
+
+        if (
+            pending_connector_line is not None
+            and not in_traceback
+            and line != _TRACEBACK_HEADER
+            and line not in (_CAUSE_CONNECTOR, _CONTEXT_CONNECTOR)
+        ):
+            issues.append(
+                IssueRef(
+                    code="dangling_exception_connector",
+                    section="coverage",
+                    severity="review",
+                    source=source_id,
+                    line=pending_connector_line,
+                )
+            )
+            pending_connector_line = None
+            pending_relation = "primary"
 
         if line == _TRACEBACK_HEADER:
             if in_traceback:
@@ -252,11 +272,53 @@ def parse_python_traceback(
             continue
 
         if line == _CAUSE_CONNECTOR:
+            if in_traceback or not exceptions:
+                issues.append(
+                    IssueRef(
+                        code="dangling_exception_connector",
+                        section="coverage",
+                        severity="review",
+                        source=source_id,
+                        line=line_no,
+                    )
+                )
+            if pending_connector_line is not None:
+                issues.append(
+                    IssueRef(
+                        code="dangling_exception_connector",
+                        section="coverage",
+                        severity="review",
+                        source=source_id,
+                        line=pending_connector_line,
+                    )
+                )
+            pending_connector_line = line_no
             pending_relation = "cause"
             idx += 1
             continue
 
         if line == _CONTEXT_CONNECTOR:
+            if in_traceback or not exceptions:
+                issues.append(
+                    IssueRef(
+                        code="dangling_exception_connector",
+                        section="coverage",
+                        severity="review",
+                        source=source_id,
+                        line=line_no,
+                    )
+                )
+            if pending_connector_line is not None:
+                issues.append(
+                    IssueRef(
+                        code="dangling_exception_connector",
+                        section="coverage",
+                        severity="review",
+                        source=source_id,
+                        line=pending_connector_line,
+                    )
+                )
+            pending_connector_line = line_no
             pending_relation = "context"
             idx += 1
             continue
@@ -387,8 +449,17 @@ def parse_python_traceback(
         repeat_match = _REPEAT_RE.match(line)
         if repeat_match and in_traceback and last_frame is not None:
             repeat_count = int(repeat_match.group("count"))
-            # Guard against extreme forged repeat counts while faithfully expanding normal recursion.
-            capped = min(repeat_count, 500)
+            capped = min(repeat_count, MAX_EXPANDED_REPEAT_FRAMES)
+            if repeat_count > MAX_EXPANDED_REPEAT_FRAMES:
+                issues.append(
+                    IssueRef(
+                        code="repeat_count_exceeds_expansion_limit",
+                        section="coverage",
+                        severity="review",
+                        source=source_id,
+                        line=line_no,
+                    )
+                )
             for _ in range(capped):
                 record_counter += 1
                 frame_index_in_chain += 1
@@ -518,6 +589,7 @@ def parse_python_traceback(
                     )
                 )
                 in_traceback = False
+                pending_connector_line = None
                 pending_relation = "primary"
                 last_frame = None
                 idx += 1
@@ -558,6 +630,17 @@ def parse_python_traceback(
                 section="coverage",
                 severity="review",
                 source=source_id,
+            )
+        )
+
+    if pending_connector_line is not None:
+        issues.append(
+            IssueRef(
+                code="dangling_exception_connector",
+                section="coverage",
+                severity="review",
+                source=source_id,
+                line=pending_connector_line,
             )
         )
 

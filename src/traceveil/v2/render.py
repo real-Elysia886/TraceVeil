@@ -27,7 +27,6 @@ import re
 from typing import Any, Collection, Sequence
 
 from .contracts import (
-    MARKDOWN_HEADING,
     MAX_CANDIDATE_BYTES,
     Candidate,
     ContractError,
@@ -216,7 +215,7 @@ def render_candidate(
     else:
         fence = _choose_dynamic_fence(jsonl_body)
         fence_len = len(fence)
-        rendered_text = f"{MARKDOWN_HEADING}\n\n{fence}jsonl\n{jsonl_body}{fence}\n"
+        rendered_text = f"# TraceVeil Share ({safe_header.format})\n\n{fence}jsonl\n{jsonl_body}{fence}\n"
 
     if "\r" in rendered_text:
         raise ContractError("non_lf_line_ending")

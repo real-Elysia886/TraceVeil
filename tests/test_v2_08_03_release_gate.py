@@ -17,6 +17,7 @@ def _all_passing_evidence(ver: str = "0.1.0") -> list[GateEvidence]:
             True,
             True,
             {"leaked_cases": 0, "leaked_checkpoints": 0, "completable_passed": 135},
+            candidate_digest="a" * 64,
         ),
         GateEvidence(
             "coverage_and_query",
@@ -25,6 +26,7 @@ def _all_passing_evidence(ver: str = "0.1.0") -> list[GateEvidence]:
             True,
             True,
             {"supported_completion_rate": 1.0, "any_residual_rate": 0.0, "false_passes": 0},
+            candidate_digest="a" * 64,
         ),
         GateEvidence(
             "official_frozen_bench",
@@ -32,7 +34,10 @@ def _all_passing_evidence(ver: str = "0.1.0") -> list[GateEvidence]:
             "release_bench",
             True,
             True,
-            {"is_mock_suite": False, "leaked_cases": 0, "false_passes": 0},
+            {"is_mock_suite": False, "official_frozen_evidence": True,
+             "evidence_tier": "official_frozen", "run_status": "completed",
+             "leaked_cases": 0, "false_passes": 0},
+            candidate_digest="a" * 64,
         ),
         GateEvidence(
             "performance",
@@ -41,8 +46,10 @@ def _all_passing_evidence(ver: str = "0.1.0") -> list[GateEvidence]:
             True,
             True,
             {"valid_runs": 30, "meets_time_budget": True, "meets_memory_budget": True},
+            candidate_digest="a" * 64,
         ),
-        GateEvidence("package_check", ver, "wheel_check", True, True, {"clean_install": True}),
+        GateEvidence("package_check", ver, "wheel_check", True, True, {"clean_install": True},
+                     candidate_digest="a" * 64),
         GateEvidence(
             "platform_matrix",
             ver,
@@ -50,18 +57,22 @@ def _all_passing_evidence(ver: str = "0.1.0") -> list[GateEvidence]:
             True,
             True,
             {"verified_platforms": ["windows", "linux"]},
+            candidate_digest="a" * 64,
         ),
     ]
 
 
 class V20803ReleaseGateTests(unittest.TestCase):
     def test_v2_08_03_six_synthetic_scenarios_assert_status_blockers_and_gaps(self):
-        # 1. All passing synthetic evidence -> technical pass, ready_for_owner_approval (never auto-released!).
-        ok = evaluate_release_gate(candidate_version="0.1.0", evidence_items=_all_passing_evidence("0.1.0"))
-        self.assertEqual(ok["technical_status"], "pass")
-        self.assertEqual(ok["release_decision"], "ready_for_owner_approval")
+        # 1. Self-reported synthetic evidence cannot stand in for a readable official history chain.
+        ok = evaluate_release_gate(candidate_version="0.1.0", candidate_digest="a" * 64,
+                                   evidence_items=_all_passing_evidence("0.1.0"))
+        self.assertEqual(ok["technical_status"], "pending_verification")
+        self.assertEqual(ok["release_decision"], "pending_verification")
         self.assertEqual(ok["blockers"], [])
-        self.assertEqual(ok["gaps"], [])
+        self.assertFalse(ok["official_frozen_evidence"])
+        self.assertIn("official_frozen_bench_history_unavailable", ok["gaps"])
+        self.assertIn("performance_protocol_report_unavailable", ok["gaps"])
 
         # 2. One privacy leak -> ALWAYS blocked!
         one_leak = _all_passing_evidence("0.1.0")

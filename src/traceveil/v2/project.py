@@ -23,6 +23,7 @@ import re
 from typing import Any, Collection, Mapping, Sequence
 
 from .adapter_jsonl import (
+    AdapterResult,
     DEFAULT_REQUEST_CONFIG,
     RequestJSONLConfig,
     adapt_jsonl_source,
@@ -37,6 +38,7 @@ from .contracts import (
     FindingCategory,
     InputKind,
     IssueRef,
+    SHARE_FORMAT_V2,
     Location,
     PolicyAction,
     RecordKind,
@@ -45,6 +47,7 @@ from .contracts import (
     ShareRecord,
     Source,
     TextSpan,
+    QueryKind,
 )
 from .detect_entities import detect_entities_in_record, detect_entities_in_text
 from .detect_secrets import (
@@ -63,6 +66,13 @@ _CONTROL_STRIP_RE = re.compile(
 )
 _USER_SEG_RE = re.compile(
     r"(?:/(?:home|Users)/|[A-Za-z]:(?:\\\\|\\)Users(?:\\\\|\\))([^/\\\s\"'<>|]+)"
+)
+_AUTH_COMPONENT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:Bearer|Basic|Token|Digest)\s+([A-Za-z0-9._~+/=-]{4,})"
+)
+_COOKIE_COMPONENT_RE = re.compile(r"(?:^|[;,\s])([A-Za-z0-9_.-]+)\s*=\s*([^;,\s]+)")
+_SENSITIVE_COOKIE_KEY_RE = re.compile(
+    r"(?i)(?:^|[_-])(?:sid|session(?:id|token)?|csrf(?:token)?|access(?:token)?|refresh(?:token)?|id_token|auth(?:orization)?|token|secret|key)(?:$|[_-])"
 )
 _KNOWN_ENTITY_KEYS: Mapping[str, tuple[str, FindingCategory, str]] = {
     "host": ("host", FindingCategory.HOST, "host"),
@@ -132,6 +142,39 @@ class ProjectionResult:
 
 def _norm_key(key: str) -> str:
     return key.strip().lower().replace("-", "_")
+
+
+def _iter_high_risk_question_values(value: Any, key: str) -> tuple[str, ...]:
+    """Return protected scalar values and credential components for question removal."""
+    cookie_container = _norm_key(key) in {"cookie", "set_cookie"}
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    results: list[str] = []
+    visited = 0
+    while stack:
+        current, depth = stack.pop()
+        visited += 1
+        if visited > 1024 or depth > 12:
+            break
+        if type(current) is str:
+            if current:
+                results.append(current)
+                results.extend(match.group(1) for match in _AUTH_COMPONENT_RE.finditer(current))
+                for match in _COOKIE_COMPONENT_RE.finditer(current):
+                    if _SENSITIVE_COOKIE_KEY_RE.search(_norm_key(match.group(1))):
+                        results.append(match.group(2))
+        elif isinstance(current, (list, tuple)):
+            if visited + len(current) > 1024:
+                break
+            stack.extend((item, depth + 1) for item in reversed(current))
+        elif isinstance(current, Mapping):
+            if visited + len(current) > 1024:
+                break
+            for child_key, child in reversed(tuple(current.items())):
+                normalized = _norm_key(child_key) if type(child_key) is str else ""
+                if cookie_container and not _SENSITIVE_COOKIE_KEY_RE.search(normalized):
+                    continue
+                stack.append((child, depth + 1))
+    return tuple(dict.fromkeys(results))
 
 
 def _split_path_canonical(raw_path: str) -> tuple[str, str]:
@@ -312,12 +355,14 @@ def _sanitize_text_with_known_values(
     return out, list(plan.issues)
 
 
-def project_sources(
+def _project_sources_with_cache(
     sources: Sequence[Source],
     *,
     profile: str | None = None,
     question: str = "",
+    query: Any = None,
     config: RequestJSONLConfig = DEFAULT_REQUEST_CONFIG,
+    _adapted_request_sources: Mapping[int, Any] | None = None,
     source_scopes: Mapping[int, str] | None = None,
     allowed_basenames: Collection[str] = (),
     manual_annotations: Sequence[ManualAnnotation] = (),
@@ -342,6 +387,7 @@ def project_sources(
         )
 
     scopes = source_scopes or {}
+    missing_query = query if getattr(query, "kind", None) is QueryKind.MISSING_MODULE else None
     allowed_set = set(allowed_basenames)
     alias_session = AliasSession(rng=rng)
 
@@ -353,13 +399,34 @@ def project_sources(
 
     known_aliases: list[tuple[str, FindingCategory, str]] = []
     known_removals: list[tuple[str, FindingCategory]] = []
+    track_question_values = bool(question)
+    manual_by_record: dict[tuple[int, int], list[ManualAnnotation]] = {}
+    for annotation in manual_annotations:
+        annotation_key = (annotation.location.source, annotation.location.record)
+        manual_by_record.setdefault(annotation_key, []).append(annotation)
 
     try:
         for src in sources:
             scope = scopes.get(src.source_id, "shared")
 
             if src.declared_kind is InputKind.REQUEST_JSONL:
-                adapted = adapt_jsonl_source(src, config=config)
+                cached = (
+                    _adapted_request_sources.get(src.source_id)
+                    if isinstance(_adapted_request_sources, Mapping)
+                    else None
+                )
+                adapted = (
+                    cached[1]
+                    if (
+                        type(cached) is tuple
+                        and len(cached) == 3
+                        and cached[0] is src
+                        and cached[2] == config
+                        and isinstance(cached[1], AdapterResult)
+                        and cached[1].source_id == src.source_id
+                    )
+                    else adapt_jsonl_source(src, config=config)
+                )
                 if adapted.status is SectionStatus.ERROR:
                     hard_error = True
                     issues.extend(adapted.issues)
@@ -380,6 +447,7 @@ def project_sources(
                     raw_fields = rec.raw_fields
                     raw_line = rec.raw_text
                     loc = rec.location
+
 
                     # Run detectors + V2-03-01 conflict policy on each record line.
                     sec_hits = detect_high_risk_in_record(
@@ -403,19 +471,16 @@ def project_sources(
                         source=loc.source,
                         record=loc.record,
                         line=loc.line,
-                        request_fields=config.request_fields,
+                        request_fields=req_field_set,
                         request_scope=scope,
                         allowed_basenames=allowed_set,
                     )
-                    rec_manual = [
-                        ann
-                        for ann in manual_annotations
-                        if ann.location.source == loc.source and ann.location.record == loc.record
-                    ]
+                    rec_manual = manual_by_record.get((loc.source, loc.record), ())
                     plan = resolve_policy(
                         sec_hits + ent_hits,
                         manual_annotations=rec_manual,
                         source_lengths={(loc.source, loc.record): len(raw_line)},
+                        _include_decisions=False,
                     )
                     if plan.status is not SectionStatus.PASS:
                         issues.extend(plan.issues)
@@ -430,7 +495,7 @@ def project_sources(
                                 out_fields["request"] = alias_session.alias(
                                     FindingCategory.REQUEST_ID, scope, rval
                                 )
-                                if type(rval) is str:
+                                if track_question_values and type(rval) is str:
                                     known_aliases.append((rval, FindingCategory.REQUEST_ID, scope))
                             break
 
@@ -441,8 +506,11 @@ def project_sources(
                         nk = _norm_key(key)
                         if nk in ALL_HIGH_RISK_KEYS:
                             src_removed += 1
-                            if type(val) is str and val:
-                                known_removals.append((val, FindingCategory.CREDENTIAL))
+                            if track_question_values:
+                                known_removals.extend(
+                                    (component, FindingCategory.CREDENTIAL)
+                                    for component in _iter_high_risk_question_values(val, nk)
+                                )
                             if nk == "authorization":
                                 out_fields["authorization"] = "[REMOVED]"
                             continue
@@ -452,12 +520,13 @@ def project_sources(
                                 FindingCategory.FILENAME, "file_identity", canonical
                             )
                             src_removed += 1
-                            for m in _USER_SEG_RE.finditer(val):
-                                known_removals.append((m.group(1), FindingCategory.USER_IDENTITY))
-                            if "/" in canonical:
-                                prefix = val[: max(val.rfind("/"), val.rfind("\\")) + 1]
-                                if prefix:
-                                    known_removals.append((prefix, FindingCategory.PATH_PREFIX))
+                            if track_question_values:
+                                for m in _USER_SEG_RE.finditer(val):
+                                    known_removals.append((m.group(1), FindingCategory.USER_IDENTITY))
+                                if "/" in canonical:
+                                    prefix = val[: max(val.rfind("/"), val.rfind("\\")) + 1]
+                                    if prefix:
+                                        known_removals.append((prefix, FindingCategory.PATH_PREFIX))
                             if basename in allowed_set:
                                 out_fields["file"] = basename
                                 out_fields["file_id"] = file_alias
@@ -468,7 +537,8 @@ def project_sources(
                         if nk in _KNOWN_ENTITY_KEYS and type(val) is str and val.strip():
                             target_key, cat, ent_scope = _KNOWN_ENTITY_KEYS[nk]
                             out_fields[target_key] = alias_session.alias(cat, ent_scope, val)
-                            known_aliases.append((val, cat, ent_scope))
+                            if track_question_values:
+                                known_aliases.append((val, cat, ent_scope))
                             continue
 
                         # Unknown / arbitrary free-text field: NEVER copy raw value; flag for review!
@@ -541,23 +611,42 @@ def project_sources(
                 if parsed_tb.status is not SectionStatus.PASS:
                     issues.extend(parsed_tb.issues)
 
-                # Collect sensitive tokens from raw traceback paths/messages so question sanitizes identically.
-                for frame in parsed_tb.frames:
-                    for m in _USER_SEG_RE.finditer(frame.raw_path):
-                        known_removals.append((m.group(1), FindingCategory.USER_IDENTITY))
-                for sec_hit in detect_high_risk_in_text(src.raw_text, source=src.source_id, record=1):
-                    if sec_hit.location.span is not None:
-                        known_removals.append(
-                            (
-                                src.raw_text[sec_hit.location.span.start : sec_hit.location.span.end],
-                                sec_hit.category,
+                # Collect sensitive tokens only when question sanitization can use them.
+                if track_question_values:
+                    for frame in parsed_tb.frames:
+                        for m in _USER_SEG_RE.finditer(frame.raw_path):
+                            known_removals.append((m.group(1), FindingCategory.USER_IDENTITY))
+                    for sec_hit in detect_high_risk_in_text(src.raw_text, source=src.source_id, record=1):
+                        if sec_hit.location.span is not None:
+                            known_removals.append(
+                                (
+                                    src.raw_text[sec_hit.location.span.start : sec_hit.location.span.end],
+                                    sec_hit.category,
+                                )
                             )
-                        )
 
                 src_projected = 0
                 src_removed = len(parsed_tb.pending_segments)
+                missing_evidence = _scan_missing_module_evidence(src.raw_text) if missing_query is not None else None
+                mod_entries = [entry for entry in (missing_evidence or ()) if entry[2] in {"ModuleNotFoundError", "builtins.ModuleNotFoundError"}]
+                evidence_valid = bool(mod_entries) and all(name is not None and name in missing_query.allowed_modules for _chain, _relation, _typ, name, _index in mod_entries) and not any(issue.code == "dangling_exception_connector" for issue in parsed_tb.issues)
+                if missing_query is not None and not evidence_valid and not any(issue.code == "query_evidence_missing" and issue.source == src.source_id for issue in issues):
+                    issues.append(IssueRef(code="query_evidence_missing", section="utility", severity="review", source=src.source_id))
+                if evidence_valid:
+                    for _chain, _relation, _typ, module_name, _record in mod_entries:
+                        if track_question_values:
+                            known_removals.append((module_name, FindingCategory.UNKNOWN))
                 for rec in parsed_tb.records:
                     out_fields = dict(rec.public_fields)
+                    if rec.kind is RecordKind.TRACEBACK_EXCEPTION:
+                        if rec.raw_fields.get("message") is not None:
+                            out_fields["message"] = "[REMOVED]"
+                        if evidence_valid:
+                            for chain, relation, typ, name, exception_index in mod_entries:
+                                current_index = sum(1 for prior in parsed_tb.records if prior.kind is RecordKind.TRACEBACK_EXCEPTION and prior.location.record <= rec.location.record) - 1
+                                if (chain, relation, typ, exception_index) == (out_fields.get("chain_index"), out_fields.get("relation"), rec.raw_fields.get("exception_type"), current_index):
+                                    out_fields["missing_module"] = name
+                                    break
                     if rec.kind is RecordKind.TRACEBACK_FRAME:
                         raw_path = rec.raw_fields.get("raw_path", "")
                         canonical, basename = _split_path_canonical(str(raw_path))
@@ -619,6 +708,8 @@ def project_sources(
                 for seg in parsed_term.segments:
                     if seg.kind == "sensitive" and seg.raw_text:
                         cat = seg.category or FindingCategory.CREDENTIAL
+                        if not track_question_values:
+                            continue
                         if cat in HIGH_RISK_CATEGORIES:
                             known_removals.append((seg.raw_text, cat))
                         elif cat is FindingCategory.PATH_PREFIX:
@@ -685,15 +776,16 @@ def project_sources(
     if hard_error:
         status = SectionStatus.ERROR
         header = None
-    elif not share_records:
+    elif not share_records or any(issue.code == "query_evidence_missing" for issue in issues):
         status = SectionStatus.REVIEW
-        issues.append(IssueRef(code="empty_projection", section="coverage", severity="review"))
+        if not share_records:
+            issues.append(IssueRef(code="empty_projection", section="coverage", severity="review"))
         header = None
     else:
         status = SectionStatus.REVIEW if issues else SectionStatus.PASS
         header = ShareHeader(
-            format=SHARE_FORMAT,
-            version=1,
+            format=SHARE_FORMAT_V2 if query is not None else SHARE_FORMAT,
+            version=2 if query is not None else 1,
             profile=chosen_profile,
             question=sanitized_question,
             synthetic_demo=synthetic_demo,
@@ -716,3 +808,85 @@ def project_sources(
         issues=tuple(issues),
         reason_codes=reason_codes,
     )
+
+
+def project_sources(
+    sources: Sequence[Source],
+    *,
+    profile: str | None = None,
+    question: str = "",
+    query: Any = None,
+    config: RequestJSONLConfig = DEFAULT_REQUEST_CONFIG,
+    source_scopes: Mapping[int, str] | None = None,
+    allowed_basenames: Collection[str] = (),
+    manual_annotations: Sequence[ManualAnnotation] = (),
+    question_removals: Sequence[tuple[int, int]] = (),
+    rng: Callable[[int], bytes] | None = None,
+    synthetic_demo: bool = False,
+) -> ProjectionResult:
+    """Project sources using the public uncached, fully validating path."""
+    return _project_sources_with_cache(
+        sources,
+        profile=profile,
+        question=question,
+        query=query,
+        config=config,
+        source_scopes=source_scopes,
+        allowed_basenames=allowed_basenames,
+        manual_annotations=manual_annotations,
+        question_removals=question_removals,
+        rng=rng,
+        synthetic_demo=synthetic_demo,
+    )
+
+
+def _scan_missing_module_evidence(text: str):
+    """Strictly parse exception tails without importing or executing modules."""
+    header = "Traceback (most recent call last):"
+    cause = "The above exception was the direct cause of the following exception:"
+    context = "During handling of the above exception, another exception occurred:"
+    exc_re = re.compile(r"^(?P<type>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)(?::(?P<msg>.*))?$")
+    message_re = re.compile(r'''^No module named (?:'([^']*)'|"([^"]*)")$''')
+    result = []
+    chain = -1
+    relation = "primary"
+    in_tb = False
+    record = 0
+    for line in text.splitlines():
+        if line == header:
+            chain += 1
+            in_tb = True
+            continue
+        if line == cause:
+            relation = "cause"
+            continue
+        if line == context:
+            relation = "context"
+            continue
+        if in_tb:
+            match = exc_re.fullmatch(line)
+            if match:
+                typ, msg = match.group("type"), match.group("msg")
+                name = None
+                if typ in {"ModuleNotFoundError", "builtins.ModuleNotFoundError"} and msg is not None:
+                    parsed = message_re.fullmatch(msg.strip())
+                    if parsed:
+                        candidate = parsed.group(1) if parsed.group(1) is not None else parsed.group(2)
+                        if candidate and all(part.isidentifier() for part in candidate.split(".")):
+                            name = candidate
+                result.append((chain, relation, typ, name, len(result)))
+                in_tb = False
+                relation = "primary"
+                continue
+    return result or None
+
+
+def _strict_missing_module_name(message):
+    if message is None:
+        return None
+    match = re.fullmatch(r'''No module named (?:'([^']*)'|"([^"]*)")''', message.strip())
+    if match is None:
+        return None
+    name = match.group(1) if match.group(1) is not None else match.group(2)
+    parts = name.split(".")
+    return name if all(part.isidentifier() for part in parts) else None

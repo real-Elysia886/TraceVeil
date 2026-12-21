@@ -20,9 +20,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import re
 from typing import Any, Collection, Mapping, Sequence
 
 from .adapter_jsonl import (
+    AdapterResult,
     DEFAULT_REQUEST_CONFIG,
     RequestJSONLConfig,
     adapt_jsonl_source,
@@ -39,6 +41,9 @@ from .contracts import (
     FindingCategory,
     InputKind,
     IssueRef,
+    LocalDiagnosticQuery,
+    PolicyAction,
+    QueryKind,
     RecordKind,
     SectionResult,
     SectionStatus,
@@ -79,6 +84,18 @@ _STATUS_PRIORITY: Mapping[SectionStatus, int] = {
     SectionStatus.NA: 0,
 }
 
+# Kept local to the independent audit path. These expressions intentionally do
+# not call or import the terminal adapter's token parser.
+_AUDIT_TERMINAL_CONTROL_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[@-Z\\-_]"
+    r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+)
+_AUDIT_TERMINAL_STATUS_RE = re.compile(r"status=(\d{3})\Z")
+_AUDIT_TERMINAL_ERROR_RE = re.compile(r"error=([A-Za-z_][A-Za-z0-9_.]*)\Z")
+_AUDIT_TERMINAL_LINE_RE = re.compile(r"line=([1-9]\d*)\Z")
+
 
 def _norm_key(key: str) -> str:
     return key.strip().lower().replace("-", "_")
@@ -101,6 +118,102 @@ def _infer_profile(sources: Sequence[Source]) -> str:
     if kinds <= {InputKind.TERMINAL_TEXT, InputKind.UNKNOWN}:
         return "terminal"
     return "mixed"
+
+
+def _scan_terminal_diagnostics_independently(
+    source: Source,
+    *,
+    manual_annotations: Sequence[ManualAnnotation] = (),
+) -> tuple[list[tuple[tuple[int, int], dict[str, Any]]], list[tuple[str, Any]], bool]:
+    """Extract terminal diagnostic groups directly from source text for audit.
+
+    This deliberately duplicates the small allowlisted token grammar and group
+    checks instead of reusing the projection adapter. The result is bound to
+    logical record positions, including multiple complete groups on one line.
+    """
+    expected: list[tuple[tuple[int, int], dict[str, Any]]] = []
+    raw_tokens: list[tuple[str, Any]] = []
+    ambiguous = False
+    record_index = 0
+    manual_spans = [
+        (ann.location.span.start, ann.location.span.end)
+        for ann in manual_annotations
+        if ann.location.source == source.source_id
+        and ann.action is PolicyAction.REMOVE
+        and ann.location.span is not None
+    ]
+    source_offset = 0
+
+    for physical_line in source.raw_text.splitlines(keepends=True):
+        line_text = physical_line.rstrip("\r\n")
+        line_start = source_offset
+        source_offset += len(physical_line)
+        if not line_text.strip():
+            continue
+        record_index += 1
+        masked_chars = list(line_text)
+        line_end = line_start + len(line_text)
+        for span_start, span_end in manual_spans:
+            mask_start = max(line_start, span_start)
+            mask_end = min(line_end, span_end)
+            for position in range(mask_start, mask_end):
+                masked_chars[position - line_start] = " "
+        # Replacing controls with whitespace preserves adjacent token
+        # boundaries. The original physical line still determines record IDs,
+        # including a line containing only ANSI control sequences.
+        cleaned = _AUDIT_TERMINAL_CONTROL_RE.sub(" ", "".join(masked_chars))
+        diagnostics: list[tuple[str, Any]] = []
+        for token in cleaned.split():
+            status_match = _AUDIT_TERMINAL_STATUS_RE.fullmatch(token)
+            error_match = _AUDIT_TERMINAL_ERROR_RE.fullmatch(token)
+            line_match = _AUDIT_TERMINAL_LINE_RE.fullmatch(token)
+            if status_match:
+                value = int(status_match.group(1))
+                if 100 <= value <= 599:
+                    diagnostics.append(("status", value))
+            elif error_match:
+                diagnostics.append(("error", error_match.group(1)))
+            elif line_match:
+                diagnostics.append(("line", int(line_match.group(1))))
+
+        if not diagnostics:
+            continue
+        raw_tokens.extend(diagnostics)
+        keys = [key for key, _value in diagnostics]
+        groups: list[list[tuple[str, Any]]] = []
+        if len(set(keys)) == len(keys):
+            groups = [diagnostics]
+        else:
+            first_key = keys[0]
+            current: list[tuple[str, Any]] = []
+            for diagnostic in diagnostics:
+                if diagnostic[0] == first_key and current:
+                    groups.append(current)
+                    current = []
+                current.append(diagnostic)
+            if current:
+                groups.append(current)
+            key_set = set(groups[0][i][0] for i in range(len(groups[0]))) if groups else set()
+            if (
+                len(groups) < 2
+                or any(
+                    not group
+                    or group[0][0] != first_key
+                    or len({key for key, _value in group}) != len(group)
+                    or {key for key, _value in group} != key_set
+                    for group in groups
+                )
+            ):
+                ambiguous = True
+                record_index += len(diagnostics) - 1
+                continue
+
+        for group_index, group in enumerate(groups):
+            fields = {key: value for key, value in group}
+            expected.append(((source.source_id, record_index + group_index), fields))
+        record_index += len(groups) - 1
+
+    return expected, raw_tokens, ambiguous
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,11 +262,89 @@ class VerifiedSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class ExternalAuditCredential:
+    """Safe local provenance for an independent external-candidate audit."""
+
+    raw_candidate_sha256: str
+    raw_candidate_bytes: int
+    mapping_version: str
+    mapped_candidate_sha256: str | None
+    external_mapped: bool
+    aligned_record_count: int
+    exit_code: int
+    report_format: str
+    evidence_source: str = "unverified_local_input"
+
+    FORMAT = "traceveil-external-audit-credential-v1"
+    VERSION = 1
+    ALLOWED_MAPPING_VERSIONS = frozenset({
+        "traceveil-share-v1", "traceveil-share-v2", "external-jsonl-v1",
+        "external-bundle-v1", "unmapped",
+    })
+    ALLOWED_EVIDENCE_SOURCES = frozenset({
+        "unverified_local_input", "handwritten_synthetic", "stub_fixture",
+        "user_supplied_candidate", "measured_local_tool",
+    })
+
+    def __post_init__(self) -> None:
+        if type(self.raw_candidate_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.raw_candidate_sha256):
+            raise ContractError("invalid_candidate_digest")
+        if type(self.raw_candidate_bytes) is not int or self.raw_candidate_bytes < 0:
+            raise ContractError("invalid_candidate_size")
+        if type(self.mapping_version) is not str or self.mapping_version not in self.ALLOWED_MAPPING_VERSIONS:
+            raise ContractError("invalid_mapping_version")
+        if self.mapped_candidate_sha256 is not None and (
+            type(self.mapped_candidate_sha256) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", self.mapped_candidate_sha256)
+        ):
+            raise ContractError("invalid_candidate_digest")
+        if type(self.external_mapped) is not bool:
+            raise ContractError("invalid_external_mapping_flag")
+        if type(self.aligned_record_count) is not int or self.aligned_record_count < 0:
+            raise ContractError("invalid_record_count")
+        if type(self.exit_code) is not int or self.exit_code not in (0, 1, 2, 3):
+            raise ContractError("invalid_exit_code")
+        if type(self.report_format) is not str or not self.report_format:
+            raise ContractError("invalid_report_format")
+        if type(self.evidence_source) is not str or self.evidence_source not in self.ALLOWED_EVIDENCE_SOURCES:
+            raise ContractError("invalid_evidence_source")
+
+    @property
+    def format(self) -> str:
+        return self.FORMAT
+
+    @property
+    def version(self) -> int:
+        return self.VERSION
+
+    @property
+    def is_real_third_party_tool_run(self) -> bool:
+        return self.evidence_source == "measured_local_tool"
+
+    def to_local_credential(self) -> dict[str, Any]:
+        return {
+            "format": self.FORMAT,
+            "version": self.VERSION,
+            "raw_candidate_sha256": self.raw_candidate_sha256,
+            "raw_candidate_bytes": self.raw_candidate_bytes,
+            "mapping_version": self.mapping_version,
+            "mapped_candidate_sha256": self.mapped_candidate_sha256,
+            "external_mapped": self.external_mapped,
+            "aligned_record_count": self.aligned_record_count,
+            "exit_code": self.exit_code,
+            "report_format": self.report_format,
+            "evidence_source": self.evidence_source,
+            "is_real_third_party_tool_run": self.is_real_third_party_tool_run,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class AuditOutcome:
     """Result of independent external candidate verification."""
 
     report: AuditReport
     parsed_candidate: ParsedExternalCandidate
+    credential: ExternalAuditCredential | None = None
 
     @property
     def exit_code(self) -> int:
@@ -162,6 +353,11 @@ class AuditOutcome:
     @property
     def approved(self) -> bool:
         return self.report.exit_code is ExitCode.PASS
+
+    def to_local_credential(self) -> dict[str, Any]:
+        if self.credential is None:
+            raise ContractError("missing_audit_credential")
+        return self.credential.to_local_credential()
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,10 +395,14 @@ class _SourceInspection:
     has_source_error: bool
     issues: list[IssueRef]
     terminal_expected_diag: dict[tuple[int, int], dict[str, Any]]
+    terminal_expected_positions: set[tuple[int, int]]
+    terminal_raw_diagnostics: dict[int, list[tuple[str, Any]]]
+    terminal_ambiguous_sources: set[int]
     terminal_expected_removed: set[tuple[int, int]]
     terminal_source_ids: set[int]
     traceback_sources: list[Source]
     request_sources: list[Source]
+    request_adapted: dict[int, Any]
 
 
 def _inspect_sources_independently(
@@ -211,6 +411,7 @@ def _inspect_sources_independently(
     config: RequestJSONLConfig,
     allowed_basenames: Collection[str],
     manual_annotations: Sequence[ManualAnnotation],
+    _adapted_request_sources: Mapping[int, Any] | None = None,
 ) -> _SourceInspection:
     expected_positions: set[tuple[int, int]] = set()
     parsed_records = 0
@@ -218,10 +419,14 @@ def _inspect_sources_independently(
     has_source_error = False
     issues: list[IssueRef] = []
     terminal_expected_diag: dict[tuple[int, int], dict[str, Any]] = {}
+    terminal_expected_positions: set[tuple[int, int]] = set()
+    terminal_raw_diagnostics: dict[int, list[tuple[str, Any]]] = {}
+    terminal_ambiguous_sources: set[int] = set()
     terminal_expected_removed: set[tuple[int, int]] = set()
     terminal_source_ids: set[int] = set()
     traceback_sources: list[Source] = []
     request_sources: list[Source] = []
+    request_adapted: dict[int, Any] = {}
 
     req_field_set = set(config.request_fields)
     diag_field_set = {config.status_field, config.event_field, config.line_field}
@@ -229,7 +434,24 @@ def _inspect_sources_independently(
     for src in sources:
         if src.declared_kind is InputKind.REQUEST_JSONL:
             request_sources.append(src)
-            adapted = adapt_jsonl_source(src, config=config)
+            cached = (
+                _adapted_request_sources.get(src.source_id)
+                if isinstance(_adapted_request_sources, Mapping)
+                else None
+            )
+            adapted = (
+                cached[1]
+                if (
+                    type(cached) is tuple
+                        and len(cached) == 3
+                    and cached[0] is src
+                        and cached[2] == config
+                        and isinstance(cached[1], AdapterResult)
+                        and cached[1].source_id == src.source_id
+                )
+                else adapt_jsonl_source(src, config=config)
+            )
+            request_adapted[src.source_id] = adapted
             if adapted.status is SectionStatus.ERROR:
                 has_source_error = True
                 issues.extend(adapted.issues)
@@ -273,6 +495,14 @@ def _inspect_sources_independently(
                 parsed_records += 1
         else:
             terminal_source_ids.add(src.source_id)
+            raw_expected, raw_tokens, raw_ambiguous = _scan_terminal_diagnostics_independently(
+                src,
+                manual_annotations=manual_annotations,
+            )
+            terminal_expected_diag.update(dict(raw_expected))
+            terminal_raw_diagnostics[src.source_id] = raw_tokens
+            if raw_ambiguous:
+                terminal_ambiguous_sources.add(src.source_id)
             parsed_term = parse_terminal_source(
                 src,
                 question="",
@@ -283,17 +513,17 @@ def _inspect_sources_independently(
                 has_source_error = True
                 issues.extend(parsed_term.issues)
                 continue
+            issues.extend(issue for issue in parsed_term.issues if issue.severity == "info")
             if parsed_term.status is SectionStatus.REVIEW:
-                issues.extend(parsed_term.issues)
+                issues.extend(issue for issue in parsed_term.issues if issue.severity != "info")
             uncovered_segments += len(parsed_term.uncovered_segments)
             for rec in parsed_term.records:
                 loc = rec.location
                 pos = (loc.source, loc.record)
                 expected_positions.add(pos)
+                terminal_expected_positions.add(pos)
                 parsed_records += 1
-                if rec.kind is RecordKind.TERMINAL_LINE and rec.public_fields:
-                    terminal_expected_diag[pos] = dict(rec.public_fields)
-                elif rec.kind is RecordKind.UNCOVERED_SEGMENT:
+                if rec.kind is RecordKind.UNCOVERED_SEGMENT:
                     terminal_expected_removed.add(pos)
 
     return _SourceInspection(
@@ -303,10 +533,14 @@ def _inspect_sources_independently(
         has_source_error=has_source_error,
         issues=issues,
         terminal_expected_diag=terminal_expected_diag,
+        terminal_expected_positions=terminal_expected_positions,
+        terminal_raw_diagnostics=terminal_raw_diagnostics,
+        terminal_ambiguous_sources=terminal_ambiguous_sources,
         terminal_expected_removed=terminal_expected_removed,
         terminal_source_ids=terminal_source_ids,
         traceback_sources=traceback_sources,
         request_sources=request_sources,
+        request_adapted=request_adapted,
     )
 
 
@@ -345,7 +579,7 @@ def _verify_terminal_utility(
         issue = IssueRef(code="candidate_unreadable", section="utility", severity="error")
         return SectionStatus.ERROR, [issue], ["candidate_unreadable"], 0, 0
 
-    if parsed_candidate.envelope_format is None:
+    if parsed_candidate.envelope_format is None and not parsed_candidate.external_mapped:
         issue = IssueRef(code="unsupported_candidate_format", section="utility", severity="review")
         return SectionStatus.REVIEW, [issue], ["unsupported_candidate_format"], 0, 0
 
@@ -359,19 +593,69 @@ def _verify_terminal_utility(
     review_issues: list[IssueRef] = []
     checked = 0
 
-    if not insp.terminal_expected_diag:
+    for candidate_record in parsed_candidate.records:
+        position = candidate_record.position_key
+        if (
+            candidate_record.source in insp.terminal_source_ids
+            and candidate_record.kind == str(RecordKind.TERMINAL_LINE)
+            and position not in insp.terminal_expected_positions
+        ):
+            fail_issues.append(
+                IssueRef(
+                    code="terminal_unexpected_record",
+                    section="utility",
+                    severity="fail",
+                    source=position[0],
+                    record=position[1],
+                )
+            )
+
+    if not insp.terminal_expected_diag and not insp.terminal_ambiguous_sources:
         review_issues.append(
             IssueRef(code="no_terminal_diagnostic_evidence", section="utility", severity="review")
         )
 
+    for source_id in sorted(insp.terminal_ambiguous_sources):
+        expected_tokens = insp.terminal_raw_diagnostics.get(source_id, [])
+        actual_tokens: list[tuple[str, Any]] = []
+        for candidate_record in parsed_candidate.records:
+            if (
+                candidate_record.source == source_id
+                and candidate_record.kind == str(RecordKind.TERMINAL_LINE)
+            ):
+                actual_tokens.extend(
+                    (key, value)
+                    for key, value in candidate_record.fields.items()
+                    if key in {"status", "error", "line"}
+                )
+        checked += len(expected_tokens)
+        if expected_tokens != actual_tokens:
+            fail_issues.append(
+                IssueRef(
+                    code="terminal_ambiguous_diagnostics_dropped_or_changed",
+                    section="utility",
+                    severity="fail",
+                    source=source_id,
+                )
+            )
+        else:
+            review_issues.append(
+                IssueRef(
+                    code="ambiguous_same_line_diagnostics",
+                    section="utility",
+                    severity="review",
+                    source=source_id,
+                )
+            )
+
     for pos, expected_fields in sorted(insp.terminal_expected_diag.items()):
         cand_rec = cand_by_pos.get(pos)
         if cand_rec is None:
-            review_issues.append(
+            fail_issues.append(
                 IssueRef(
                     code="terminal_record_missing",
                     section="utility",
-                    severity="review",
+                    severity="fail",
                     source=pos[0],
                     record=pos[1],
                 )
@@ -458,7 +742,7 @@ def _verify_terminal_utility(
     )
 
 
-def audit_candidate(
+def _audit_candidate_with_cache(
     sources: Sequence[Source],
     candidate_bytes: bytes,
     *,
@@ -472,6 +756,11 @@ def audit_candidate(
     mode: str = "audit",
     synthetic_demo: bool = False,
     effective_entities_override: int | None = None,
+    query: LocalDiagnosticQuery | None = None,
+    external_mapping: str = "auto",
+    evidence_source: str = "unverified_local_input",
+    max_correlation_pairs: int = 50000,
+    _adapted_request_sources: Mapping[int, Any] | None = None,
 ) -> AuditOutcome:
     """Independently verify final candidate bytes against original sources and policy.
 
@@ -482,18 +771,49 @@ def audit_candidate(
         raise ContractError("invalid_candidate_bytes")
     if not isinstance(sources, (list, tuple)) or any(not isinstance(s, Source) for s in sources):
         raise ContractError("invalid_sources")
-
+    if query is not None and not isinstance(query, LocalDiagnosticQuery):
+        raise ContractError("invalid_query")
+    if query is not None and query.kind is QueryKind.MISSING_MODULE and not query.allowed_modules:
+        issue = IssueRef(code="query_evidence_missing", section="utility", severity="review")
+        report = _diagnostic_only_report(
+            sources=sources,
+            profile=profile or _infer_profile(sources),
+            status=SectionStatus.REVIEW,
+            issues=(issue,),
+            parsed_records=0,
+            effective_entities=0,
+            uncovered_segments=0,
+            max_issues=max_issues,
+            synthetic_demo=synthetic_demo,
+            query_summary=query.to_public_summary(),
+        )
+        parsed = ParsedExternalCandidate(
+            status=SectionStatus.REVIEW,
+            envelope_format=None,
+            profile=profile,
+            synthetic_demo=False,
+            records=(),
+            aligned_positions=(),
+            missing_positions=(),
+            unexpected_positions=(),
+            byte_length=len(candidate_bytes),
+            issues=(issue,),
+            reason_codes=(issue.code,),
+        )
+        return AuditOutcome(report=report, parsed_candidate=parsed)
     chosen_profile = profile or _infer_profile(sources)
     insp = _inspect_sources_independently(
         sources,
         config=config,
         allowed_basenames=allowed_basenames,
         manual_annotations=manual_annotations,
+        _adapted_request_sources=_adapted_request_sources,
     )
 
     parsed_cand = parse_external_candidate(
         candidate_bytes,
         expected_positions=insp.expected_positions if insp.expected_positions else None,
+        external_mapping=external_mapping,
     )
 
     # 1. Privacy section (V2-03-06).
@@ -505,6 +825,8 @@ def audit_candidate(
         request_fields=config.request_fields,
         allowed_basenames=allowed_basenames,
         extra_targets=q_targets,
+        allowed_missing_modules=(query.allowed_modules if query is not None and query.kind is QueryKind.MISSING_MODULE else ()),
+        request_adapted=insp.request_adapted,
     )
 
     # 2. Utility section (V2-03-07 request + V2-03-08 traceback + terminal verifier).
@@ -514,6 +836,8 @@ def audit_candidate(
     util_checked = 0
     comparable_relations = 0
     applicable_queries = 0
+    request_result = None
+    traceback_results = []
 
     if insp.request_sources:
         req_res = verify_request_correlation(
@@ -521,7 +845,11 @@ def audit_candidate(
             parsed_cand,
             config=config,
             source_scopes=source_scopes,
+            target_status=(query.status_filter if query is not None and query.kind is QueryKind.HTTP_STATUS else 504),
+            max_correlation_pairs=max_correlation_pairs,
+            source_adapted=insp.request_adapted,
         )
+        request_result = req_res
         util_statuses.append(req_res.status)
         util_reasons.extend(req_res.section.reason_codes)
         util_issues.extend(req_res.issues)
@@ -531,7 +859,8 @@ def audit_candidate(
 
     if insp.traceback_sources:
         for tb_src in insp.traceback_sources:
-            tb_res = verify_traceback_chain(tb_src, parsed_cand)
+            tb_res = verify_traceback_chain(tb_src, parsed_cand, query=query)
+            traceback_results.append(tb_res)
             util_statuses.append(tb_res.status)
             util_reasons.extend(tb_res.section.reason_codes)
             util_issues.extend(tb_res.issues)
@@ -550,6 +879,40 @@ def audit_candidate(
         util_checked += t_checked
         comparable_relations += t_checked
         applicable_queries += t_queries
+
+    query_summary = None
+    if query is not None:
+        query_summary = query.to_public_summary()
+        if query.kind is QueryKind.HTTP_STATUS:
+            if request_result is None:
+                issue = IssueRef(code="query_evidence_missing", section="utility", severity="review")
+                util_issues.append(issue)
+                util_statuses.append(SectionStatus.REVIEW)
+                util_reasons.append(issue.code)
+            else:
+                query_summary = {
+                    **query_summary,
+                    "matched_count": max(
+                        0,
+                        request_result.original_match_count - request_result.missing_match_count,
+                    ),
+                    "missing_match_count": request_result.missing_match_count,
+                    "extra_match_count": request_result.extra_match_count,
+                }
+        elif query.kind is QueryKind.MISSING_MODULE:
+            if not insp.traceback_sources:
+                if not any(issue.code == "query_evidence_missing" for issue in util_issues):
+                    issue = IssueRef(code="query_evidence_missing", section="utility", severity="review")
+                    util_issues.append(issue)
+                    util_statuses.append(SectionStatus.REVIEW)
+                    util_reasons.append(issue.code)
+            else:
+                query_summary = {
+                    **query_summary,
+                    "matched_count": sum(result.matched_count for result in traceback_results),
+                    "missing_match_count": sum(result.missing_match_count for result in traceback_results),
+                    "extra_match_count": sum(result.extra_match_count for result in traceback_results),
+                }
 
     if util_statuses:
         util_status = _combine_statuses(util_statuses)
@@ -576,7 +939,12 @@ def audit_candidate(
     cov_statuses = [parsed_cand.status]
     if insp.has_source_error:
         cov_statuses.append(SectionStatus.ERROR)
-    elif insp.issues or insp.uncovered_segments > 0 or not sources or insp.parsed_records == 0:
+    elif (
+        any(issue.severity != "info" for issue in insp.issues)
+        or insp.uncovered_segments > 0
+        or not sources
+        or insp.parsed_records == 0
+    ):
         cov_statuses.append(SectionStatus.REVIEW)
     else:
         cov_statuses.append(SectionStatus.PASS)
@@ -622,8 +990,61 @@ def audit_candidate(
         mode=mode,
         profile=chosen_profile,
         synthetic_demo=synthetic_demo or parsed_cand.synthetic_demo,
+        query_summary=query_summary,
     )
-    return AuditOutcome(report=report, parsed_candidate=parsed_cand)
+    mapping_version = parsed_cand.mapping_version or "unmapped"
+    credential = ExternalAuditCredential(
+        raw_candidate_sha256=parsed_cand.raw_sha256,
+        raw_candidate_bytes=parsed_cand.byte_length,
+        mapping_version=mapping_version,
+        mapped_candidate_sha256=parsed_cand.mapped_sha256,
+        external_mapped=parsed_cand.external_mapped,
+        aligned_record_count=len(parsed_cand.aligned_positions),
+        exit_code=int(report.exit_code),
+        report_format=report.format,
+        evidence_source=evidence_source,
+    )
+    return AuditOutcome(report=report, parsed_candidate=parsed_cand, credential=credential)
+
+
+def audit_candidate(
+    sources: Sequence[Source],
+    candidate_bytes: bytes,
+    *,
+    profile: str | None = None,
+    question: str = "",
+    config: RequestJSONLConfig = DEFAULT_REQUEST_CONFIG,
+    source_scopes: Mapping[int, str] | None = None,
+    allowed_basenames: Collection[str] = (),
+    manual_annotations: Sequence[ManualAnnotation] = (),
+    max_issues: int = 100,
+    mode: str = "audit",
+    synthetic_demo: bool = False,
+    effective_entities_override: int | None = None,
+    query: LocalDiagnosticQuery | None = None,
+    external_mapping: str = "auto",
+    evidence_source: str = "unverified_local_input",
+    max_correlation_pairs: int = 50000,
+) -> AuditOutcome:
+    """Independently audit candidate bytes on the public uncached parser path."""
+    return _audit_candidate_with_cache(
+        sources,
+        candidate_bytes,
+        profile=profile,
+        question=question,
+        config=config,
+        source_scopes=source_scopes,
+        allowed_basenames=allowed_basenames,
+        manual_annotations=manual_annotations,
+        max_issues=max_issues,
+        mode=mode,
+        synthetic_demo=synthetic_demo,
+        effective_entities_override=effective_entities_override,
+        query=query,
+        external_mapping=external_mapping,
+        evidence_source=evidence_source,
+        max_correlation_pairs=max_correlation_pairs,
+    )
 
 
 def _diagnostic_only_report(
@@ -637,6 +1058,7 @@ def _diagnostic_only_report(
     uncovered_segments: int,
     max_issues: int,
     synthetic_demo: bool,
+    query_summary: Mapping[str, Any] | None = None,
 ) -> AuditReport:
     cov_issues = [i for i in issues if i.section == "coverage"]
     priv_issues = [i for i in issues if i.section == "privacy"]
@@ -690,6 +1112,7 @@ def _diagnostic_only_report(
         mode="prepare",
         profile=profile,
         synthetic_demo=synthetic_demo,
+        query_summary=query_summary,
     )
 
 
@@ -709,6 +1132,8 @@ def prepare_candidate(
     input_revision: int = 1,
     policy_revision: int = 1,
     synthetic_demo: bool = False,
+    query: LocalDiagnosticQuery | None = None,
+    max_correlation_pairs: int = 50000,
 ) -> PrepareOutcome:
     """Project sources, serialize final bytes ONCE, and independently audit them.
 
@@ -722,19 +1147,25 @@ def prepare_candidate(
 
     if not isinstance(sources, (list, tuple)) or any(not isinstance(s, Source) for s in sources):
         raise ContractError("invalid_sources")
+    if query is not None and not isinstance(query, LocalDiagnosticQuery):
+        raise ContractError("invalid_query")
 
     chosen_profile = profile or _infer_profile(sources)
     if not sources:
+        empty_issues = [IssueRef(code="no_evidence", section="coverage", severity="review")]
+        if query is not None:
+            empty_issues.append(IssueRef(code="query_evidence_missing", section="utility", severity="review"))
         report = _diagnostic_only_report(
             sources=sources,
             profile=chosen_profile,
             status=SectionStatus.REVIEW,
-            issues=(IssueRef(code="no_evidence", section="coverage", severity="review"),),
+            issues=tuple(empty_issues),
             parsed_records=0,
             effective_entities=0,
             uncovered_segments=0,
             max_issues=max_issues,
             synthetic_demo=synthetic_demo,
+            query_summary=query.to_public_summary() if query is not None else None,
         )
         return PrepareOutcome(
             report=report,
@@ -754,6 +1185,7 @@ def prepare_candidate(
         question_removals=question_removals,
         rng=rng,
         synthetic_demo=synthetic_demo,
+        query=query,
     )
 
     if (
@@ -771,6 +1203,36 @@ def prepare_candidate(
             uncovered_segments=projection.uncovered_segments,
             max_issues=max_issues,
             synthetic_demo=synthetic_demo,
+            query_summary=query.to_public_summary() if query is not None else None,
+        )
+        return PrepareOutcome(
+            report=report,
+            snapshot=None,
+            input_revision=input_revision,
+            policy_revision=policy_revision,
+        )
+
+    blocking_traceback_review_codes = {
+        "dangling_exception_connector",
+        "repeat_count_exceeds_expansion_limit",
+    }
+    traceback_boundary_issues = [
+        issue
+        for issue in projection.issues
+        if issue.code in blocking_traceback_review_codes
+    ]
+    if traceback_boundary_issues:
+        report = _diagnostic_only_report(
+            sources=sources,
+            profile=chosen_profile,
+            status=SectionStatus.REVIEW,
+            issues=projection.issues,
+            parsed_records=len(projection.records),
+            effective_entities=projection.effective_entities,
+            uncovered_segments=projection.uncovered_segments,
+            max_issues=max_issues,
+            synthetic_demo=synthetic_demo,
+            query_summary=query.to_public_summary() if query is not None else None,
         )
         return PrepareOutcome(
             report=report,
@@ -797,6 +1259,7 @@ def prepare_candidate(
             uncovered_segments=projection.uncovered_segments,
             max_issues=max_issues,
             synthetic_demo=synthetic_demo,
+            query_summary=query.to_public_summary() if query is not None else None,
         )
         return PrepareOutcome(
             report=report,
@@ -819,6 +1282,8 @@ def prepare_candidate(
         mode="prepare",
         synthetic_demo=synthetic_demo,
         effective_entities_override=projection.effective_entities,
+        query=query,
+        max_correlation_pairs=max_correlation_pairs,
     )
 
     if audit_outcome.report.exit_code is ExitCode.PASS:
@@ -857,6 +1322,7 @@ class PrepareSession:
         self._next_run_id: int = 1
         self._sources: tuple[Source, ...] = ()
         self._question: str = ""
+        self._query: LocalDiagnosticQuery = LocalDiagnosticQuery()
         self._envelope_format: EnvelopeFormat = EnvelopeFormat.MARKDOWN
         self._profile: str | None = None
         self._config: RequestJSONLConfig = DEFAULT_REQUEST_CONFIG
@@ -891,6 +1357,16 @@ class PrepareSession:
     @property
     def question(self) -> str:
         return self._question
+
+    @property
+    def query(self) -> LocalDiagnosticQuery:
+        return self._query
+
+    def set_query(self, query: LocalDiagnosticQuery) -> None:
+        if not isinstance(query, LocalDiagnosticQuery):
+            raise ContractError("invalid_query")
+        self._query = query
+        self._invalidate_policy()
 
     def _invalidate_input(self) -> None:
         self._input_revision += 1
@@ -951,6 +1427,7 @@ class PrepareSession:
     def clear(self) -> None:
         self._sources = ()
         self._question = ""
+        self._query = LocalDiagnosticQuery()
         self._source_scopes = {}
         self._allowed_basenames = frozenset()
         self._manual_annotations = ()
@@ -994,6 +1471,7 @@ class PrepareSession:
             input_revision=token.input_revision,
             policy_revision=token.policy_revision,
             synthetic_demo=self._synthetic_demo,
+            query=self._query if self._query.kind is not QueryKind.DEFAULT else None,
         )
 
     def commit_prepare(self, token: PrepareToken, outcome: PrepareOutcome) -> bool:

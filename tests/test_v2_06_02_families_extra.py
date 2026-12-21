@@ -43,10 +43,21 @@ class V20602FamiliesExtraTests(unittest.TestCase):
             self.assertIn("\r\n", raw)
             self.assertIn("\x1b[31m", raw)
             self.assertIn("合成告警🙂", raw)
-            self.assertEqual(len(case.sensitive_spans), 2)
-            path_slice = raw[case.sensitive_spans[0].start : case.sensitive_spans[0].end]
-            pwd_slice = raw[case.sensitive_spans[1].start : case.sensitive_spans[1].end]
+            self.assertEqual(len(case.sensitive_spans), 3)
+            spans_by_category = {span.category: span for span in case.sensitive_spans}
+            self.assertEqual(
+                set(spans_by_category), {"path_prefix", "filename", "credential"}
+            )
+            ordered_spans = sorted(case.sensitive_spans, key=lambda span: span.start)
+            self.assertEqual(ordered_spans, list(case.sensitive_spans))
+            path_span = spans_by_category["path_prefix"]
+            filename_span = spans_by_category["filename"]
+            pwd_span = spans_by_category["credential"]
+            path_slice = raw[path_span.start : path_span.end]
+            filename_slice = raw[filename_span.start : filename_span.end]
+            pwd_slice = raw[pwd_span.start : pwd_span.end]
             self.assertTrue(path_slice.startswith("C:\\Users\\") and path_slice.endswith("\\shop\\"))
+            self.assertEqual(filename_slice, "client.py")
             self.assertTrue(pwd_slice.startswith("SYNTH_ANSI_PWD_"))
 
         # Every family carries explicit verdict & rationale distinguishing review (3) vs pass (0).

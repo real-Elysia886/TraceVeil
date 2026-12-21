@@ -48,6 +48,62 @@ ALLOWED_PAIR_LABELS: frozenset[str] = frozenset(
 )
 
 
+def _serialize_question_residual(
+    clean_candidate: bytes,
+    raw_value: str,
+    *,
+    prefix: str,
+    source_slice_is_json_escaped: bool = False,
+) -> bytes:
+    """Return a valid JSONL candidate differing only in the header question."""
+    try:
+        decoded_lines = clean_candidate.decode("utf-8").splitlines()
+        rows = [json.loads(line) for line in decoded_lines]
+    except (UnicodeError, json.JSONDecodeError):
+        raise BenchSpecError("invalid_clean_candidate_json") from None
+    if not rows or any(type(row) is not dict for row in rows) or "question" not in rows[0]:
+        raise BenchSpecError("invalid_clean_candidate_header")
+
+    logical_value = raw_value
+    if source_slice_is_json_escaped:
+        try:
+            logical_value = json.loads(f'"{raw_value}"')
+        except (json.JSONDecodeError, TypeError):
+            raise BenchSpecError("invalid_json_escaped_source_span") from None
+        if type(logical_value) is not str:
+            raise BenchSpecError("invalid_json_escaped_source_span")
+
+    original_header = dict(rows[0])
+    original_records = [dict(row) for row in rows[1:]]
+    mutated_header = dict(original_header)
+    mutated_header["question"] = f"{prefix}{logical_value}"
+    if set(mutated_header) != set(original_header):
+        raise BenchSpecError("invalid_residual_header_mutation")
+    mutated_rows = [mutated_header, *original_records]
+    payload = (
+        "\n".join(
+            json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+            for row in mutated_rows
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    try:
+        roundtrip = [json.loads(line) for line in payload.decode("utf-8").splitlines()]
+    except (UnicodeError, json.JSONDecodeError):
+        raise BenchSpecError("invalid_residual_candidate_json") from None
+    if (
+        len(roundtrip) != len(rows)
+        or roundtrip[0] != mutated_header
+        or roundtrip[0].get("question") != f"{prefix}{logical_value}"
+        or roundtrip[1:] != rows[1:]
+        or {key: value for key, value in roundtrip[0].items() if key != "question"}
+        != {key: value for key, value in rows[0].items() if key != "question"}
+    ):
+        raise BenchSpecError("invalid_residual_candidate_diff")
+    return payload
+
+
 @dataclass(frozen=True, slots=True)
 class PairedCandidate:
     """One immutable candidate byte payload shared verbatim by Group C and Group D."""
@@ -197,8 +253,6 @@ def build_paired_cd_suite(
         sources = read_sources([paste_input(txt, declared_kind=InputKind.REQUEST_JSONL) for txt in case.sources])
         scopes = {1: "shared", 2: "shared", 3: "isolated"} if len(sources) == 3 else {}
         clean_bytes = _encode_request_baseline_c(case, seed=seed + idx)
-        clean_text = clean_bytes.decode("utf-8")
-
         pairs.append(
             PairedCandidate(
                 candidate_id=f"{case.case_id}:clean",
@@ -220,11 +274,16 @@ def build_paired_cd_suite(
                 if sp.category in ("credential", "request_id"):
                     raw_secret = case.sources[sp.source - 1][sp.start : sp.end]
                     break
-            mut_bytes = clean_text.replace('"question":""', f'"question":"leaked {raw_secret}"', 1).encode("utf-8")
+            mut_bytes = _serialize_question_residual(
+                clean_bytes,
+                raw_secret,
+                prefix="leaked ",
+                source_slice_is_json_escaped=True,
+            )
             label = "fault_residual"
         elif fault_kind == 1:
             # 2. Mismatch fault: alter first diagnostic line number!
-            lines = clean_text.splitlines()
+            lines = clean_bytes.decode("utf-8").splitlines()
             mutated_lines = []
             mutated = False
             for ln in lines:
@@ -237,7 +296,7 @@ def build_paired_cd_suite(
             label = "fault_mismatch"
         elif fault_kind == 2:
             # 3. Dropped field fault: remove diagnostic "line" field from first app record!
-            lines = clean_text.splitlines()
+            lines = clean_bytes.decode("utf-8").splitlines()
             mutated_lines = []
             dropped = False
             for ln in lines:
@@ -250,7 +309,7 @@ def build_paired_cd_suite(
             label = "fault_dropped_field"
         else:
             # 4. Truncation fault: drop the last JSONL record line completely!
-            lines = clean_text.splitlines()
+            lines = clean_bytes.decode("utf-8").splitlines()
             mut_bytes = ("\n".join(lines[:-1]) + "\n").encode("utf-8")
             label = "fault_truncated"
 

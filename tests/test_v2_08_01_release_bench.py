@@ -11,7 +11,12 @@ import tempfile
 import unittest
 
 from traceveil.v2.bench_spec import BENCH_MANIFEST_VERSION
-from traceveil.v2.release_bench import compute_file_sha256
+from traceveil.v2.release_bench import (
+    compute_file_sha256,
+    compute_release_content_digests,
+    release_policy_config,
+    _load_frozen_suite_cases,
+)
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -22,6 +27,7 @@ def _write_mock_frozen_suite(suite_path: Path) -> str:
     s = gw.index("SYNTH_MOCK_FROZEN_CRED")
     payload = {
         "suite": "mock_frozen_only",
+        "is_mock_suite": True,
         "cases": [
             {
                 "case_id": "mock_frozen_001",
@@ -69,6 +75,14 @@ class V20801ReleaseBenchTests(unittest.TestCase):
             cwd = Path(tmp)
             suite_file = cwd / "mock_frozen_suite.json"
             fp = _write_mock_frozen_suite(suite_file)
+            candidate_file = cwd / "candidate.bin"
+            candidate_file.write_bytes(b"synthetic candidate fixture v1\n")
+            content_digests = compute_release_content_digests(
+                _load_frozen_suite_cases(suite_file),
+                policy_id="v2-default",
+                candidate_files=(candidate_file.name,),
+                base_dir=cwd,
+            )
             hist_dir = cwd / "history"
             manifest_file = cwd / "release_manifest.json"
 
@@ -79,13 +93,17 @@ class V20801ReleaseBenchTests(unittest.TestCase):
 
             # 2. Tampered fingerprint -> rejected (exit 2, suite_fingerprint_mismatch)!
             manifest_data = {
+                "manifest_version": 2,
                 "candidate_version": "0.1.0-rc1",
                 "policy_id": "v2-default",
+                "policy_config": release_policy_config("v2-default"),
                 "suite_path": suite_file.name,
                 "suite_fingerprint": "0" * 64,
                 "environment": "windows-py313-mock",
                 "owner_approved": True,
                 "is_mock_suite": True,
+                "candidate_files": [candidate_file.name],
+                **content_digests,
             }
             manifest_file.write_text(json.dumps(manifest_data), encoding="utf-8")
             r_tamper = self._run_cli(
@@ -117,6 +135,9 @@ class V20801ReleaseBenchTests(unittest.TestCase):
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             out = json.loads(r_ok.stdout)
             self.assertTrue(out["is_mock_suite"])
+            self.assertFalse(out["official_frozen_evidence"])
+            self.assertEqual(out["evidence_tier"], "mock_mechanism_only")
+            self.assertEqual(out["run_status"], "completed")
             self.assertEqual(out["candidate_version"], "0.1.0-rc1")
             self.assertEqual(out["group_e"]["overall"]["cases_with_any_residual"], 0)
             hist_file = hist_dir / "release-0.1.0-rc1.json"

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 import json
+from json.decoder import scanstring
 from typing import Any
 
 from .contracts import (
@@ -106,16 +107,8 @@ def _decode_line(text):
 def _scan_string(text, start):
     if start >= len(text) or text[start] != '"':
         raise ValueError
-    cursor = start + 1
-    while cursor < len(text):
-        char = text[cursor]
-        if char == '"':
-            return cursor + 1
-        if char == "\\":
-            cursor += 2
-        else:
-            cursor += 1
-    raise ValueError
+    _, end = scanstring(text, start + 1, True)
+    return end
 
 
 def _scan_value(text, start):
@@ -168,13 +161,47 @@ def _object_value_spans(text, start, absolute_base):
     if start >= len(text) or text[start] != "{":
         raise ValueError
     spans = {}
+    if (
+        text.find(" ") < 0
+        and text.find("\t") < 0
+        and text.find("\r") < 0
+        and text.find("\n") < 0
+    ):
+        cursor = start + 1
+        if cursor < len(text) and text[cursor] == "}":
+            return spans
+        while cursor < len(text):
+            key_start = cursor
+            if text[key_start] != '"':
+                raise ValueError
+            key, key_end = scanstring(text, key_start + 1, True)
+            if key_end >= len(text) or text[key_end] != ":":
+                raise ValueError
+            value_start = key_end + 1
+            value_end = _scan_value(text, value_start)
+            spans[key] = (
+                absolute_base + value_start,
+                absolute_base + value_end,
+                value_start,
+                value_end,
+            )
+            cursor = value_end
+            if cursor < len(text) and text[cursor] == ",":
+                cursor += 1
+                continue
+            if cursor < len(text) and text[cursor] == "}":
+                return spans
+            raise ValueError
+        raise ValueError
+
     cursor = _skip_space(text, start + 1)
     if cursor < len(text) and text[cursor] == "}":
         return spans
     while cursor < len(text):
         key_start = cursor
-        key_end = _scan_string(text, key_start)
-        key = json.loads(text[key_start:key_end])
+        if key_start >= len(text) or text[key_start] != '"':
+            raise ValueError
+        key, key_end = scanstring(text, key_start + 1, True)
         cursor = _skip_space(text, key_end)
         if cursor >= len(text) or text[cursor] != ":":
             raise ValueError
@@ -197,6 +224,13 @@ def _object_value_spans(text, start, absolute_base):
 
 
 def _resolve_nested(document, text, spans, path, absolute_base):
+    if "." not in path:
+        entry = spans.get(path)
+        if entry is None:
+            return None, None, None
+        start, end, _, _ = entry
+        return document[path], (start, end), None
+
     parts = path.split(".")
     literal = path in document
     nested = True

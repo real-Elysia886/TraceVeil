@@ -8,7 +8,7 @@ Design invariants:
   control sequences are isolated as ``control_sequence`` segments.
 - Partitions every non-whitespace span across both body lines and user question
   with ZERO overlap into: ``control_sequence``, ``diagnostic_kv``, ``sensitive``,
-  ``excluded_manual``, or ``uncovered``.
+  ``dropped_non_diagnostic``, ``excluded_manual``, or ``uncovered``.
 - Blank/whitespace-only inputs cannot pass (``SectionStatus.REVIEW``).
 - Structured formats (``REQUEST_JSONL``, ``PYTHON_TRACEBACK``) are NEVER
   silently downgraded to terminal text (``SectionStatus.ERROR``).
@@ -16,7 +16,7 @@ Design invariants:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 from typing import Any, Collection, Sequence
 
@@ -50,15 +50,45 @@ _KNOWN_SENSITIVE_KEY_LABELS: frozenset[str] = ALL_HIGH_RISK_KEYS | frozenset(
         "client_ip",
         "source_ip",
         "dest_ip",
+        "path",
+        "file",
+        "filepath",
+        "file_path",
+        "dir",
+        "directory",
+        "src_path",
+        "log_path",
+        "workdir",
+        "cwd",
     }
 )
 
 # ANSI CSI, OSC, ESC 2-byte sequences, and C0 control chars (excluding \t, \r, \n).
 _CONTROL_RE = re.compile(
-    r"\x1b\[[0-9;?]*[ -/]*[@-~]"
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
     r"|\x1b[@-Z\\-_]"
     r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+)
+_ANSI_SEQUENCE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[@-Z\\-_]"
+)
+_STANDARD_LOG_LEVELS: frozenset[str] = frozenset(
+    {
+        "TRACE",
+        "DEBUG",
+        "INFO",
+        "NOTICE",
+        "WARN",
+        "WARNING",
+        "ERROR",
+        "ERR",
+        "CRITICAL",
+        "FATAL",
+        "ALERT",
+    }
 )
 _STATUS_TOKEN_RE = re.compile(r"^status=(?P<val>\d{3})$")
 _ERROR_TOKEN_RE = re.compile(r"^error=(?P<val>[A-Za-z_][A-Za-z0-9_.]*)$")
@@ -70,11 +100,12 @@ _TOKEN_RE = re.compile(r"[^\s]+")
 class TerminalSegment:
     """One non-overlapping classified span inside a terminal source or user question."""
 
-    kind: str  # "control_sequence" | "diagnostic_kv" | "sensitive" | "excluded_manual" | "uncovered"
+    kind: str  # "control_sequence" | "diagnostic_kv" | "sensitive" | "dropped_non_diagnostic" | "excluded_manual" | "uncovered"
     location: Location
     in_question: bool = False
     diagnostic_key: str | None = None
     category: FindingCategory | None = None
+    drop_reason: str | None = None
     raw_text: str = field(default="", repr=False)
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -87,6 +118,8 @@ class TerminalSegment:
             out["diagnostic_key"] = self.diagnostic_key
         if self.category is not None:
             out["category"] = str(self.category)
+        if self.drop_reason is not None:
+            out["drop_reason"] = self.drop_reason
         return out
 
 
@@ -105,6 +138,10 @@ class ParsedTerminalResult:
     issues: tuple[IssueRef, ...]
     reason_codes: tuple[str, ...]
 
+    @property
+    def dropped_non_diagnostic_count(self) -> int:
+        return sum(segment.kind == "dropped_non_diagnostic" for segment in self.segments)
+
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "status": str(self.status),
@@ -115,6 +152,10 @@ class ParsedTerminalResult:
             "uncovered_count": len(self.uncovered_segments),
             "control_sequence_count": self.control_sequence_count,
             "diagnostic_field_count": self.diagnostic_field_count,
+            "dropped_non_diagnostic_count": self.dropped_non_diagnostic_count,
+            "dropped_non_diagnostic_policy": (
+                "structured_tsv_non_diagnostic" if self.dropped_non_diagnostic_count else None
+            ),
             "reason_codes": list(self.reason_codes),
             "issues": [issue.to_public_dict() for issue in self.issues],
         }
@@ -159,6 +200,126 @@ def _parse_diagnostic_token(token: str) -> tuple[str, Any] | None:
     if m_line:
         return "line", int(m_line.group("val"))
     return None
+
+
+def _group_ordered_diagnostics(
+    diagnostics: Sequence[tuple[str, Any, int, int]],
+) -> tuple[list[list[tuple[str, Any, int, int]]], bool]:
+    """Split repeated same-line diagnostics into complete ordered groups.
+
+    Repeated fields are never collapsed. A repeated row is considered
+    unambiguous only when every group starts with the first key, contains each
+    key once, and has the same key set. The boolean result marks ambiguity.
+    """
+    if not diagnostics:
+        return [], False
+
+    keys = [item[0] for item in diagnostics]
+    if len(set(keys)) == len(keys):
+        return [list(diagnostics)], False
+
+    first_key = keys[0]
+    groups: list[list[tuple[str, Any, int, int]]] = []
+    current: list[tuple[str, Any, int, int]] = []
+    for item in diagnostics:
+        if item[0] == first_key and current:
+            groups.append(current)
+            current = []
+        current.append(item)
+    if current:
+        groups.append(current)
+
+    if len(groups) < 2:
+        return [], True
+    first_group_keys = [item[0] for item in groups[0]]
+    expected_key_set = set(first_group_keys)
+    if len(first_group_keys) != len(expected_key_set):
+        return [], True
+    for group in groups:
+        group_keys = [item[0] for item in group]
+        if (
+            not group
+            or group[0][0] != first_key
+            or len(group_keys) != len(set(group_keys))
+            or set(group_keys) != expected_key_set
+        ):
+            return [], True
+    return groups, False
+
+
+def _structured_tsv_drop_ranges(
+    text: str,
+    *,
+    line_start: int,
+    line_end: int,
+    occupied: Sequence[tuple[int, int]],
+    sensitive_starts: Collection[int],
+) -> tuple[tuple[int, int], ...]:
+    """Locate the log-level and bounded message columns of a strict TSV row.
+
+    The suffix after the message column must contain only supported diagnostic
+    tokens. The function returns original-text offsets and does not classify or
+    expose any raw values.
+    """
+    line = text[line_start:line_end]
+    tabs = [match.start() for match in re.finditer("\\t", line)]
+    if len(tabs) < 2:
+        return ()
+
+    first_tab = line_start + tabs[0]
+    second_tab = line_start + tabs[1]
+    prefix = text[line_start:first_tab]
+    visible_prefix = _ANSI_SEQUENCE_RE.sub("", prefix).strip()
+    if visible_prefix.startswith("[") and visible_prefix.endswith("]"):
+        visible_prefix = visible_prefix[1:-1].strip()
+    if visible_prefix.upper() not in _STANDARD_LOG_LEVELS:
+        return ()
+
+    message_start = first_tab + 1
+    message_end = second_tab
+    if not text[message_start:message_end].strip():
+        return ()
+    message_tokens = _TOKEN_RE.findall(
+        _CONTROL_RE.sub(" ", text[message_start:message_end])
+    )
+    if any(_parse_diagnostic_token(token) is not None for token in message_tokens):
+        return ()
+
+    diagnostic_suffix = _CONTROL_RE.sub(" ", text[message_end + 1 : line_end])
+    diagnostic_tokens = _TOKEN_RE.findall(diagnostic_suffix)
+    if not diagnostic_tokens or any(
+        _parse_diagnostic_token(token) is None for token in diagnostic_tokens
+    ):
+        return ()
+
+    # A sensitive-key label is covered only when a detector reserved the value
+    # immediately after it. An unbacked `path=unknown_prose` remains REVIEW even
+    # if it appears in a candidate message slot.
+    for free_start, free_end in _subtract_intervals(message_start, message_end, occupied):
+        chunk = text[free_start:free_end]
+        for match in _TOKEN_RE.finditer(chunk):
+            token = match.group(0)
+            token_start = free_start + match.start()
+            token_end = free_start + match.end()
+            separator_offsets = [token.index(separator) for separator in ("=", ":") if separator in token]
+            if separator_offsets:
+                separator_offset = min(separator_offsets)
+                label = token[:separator_offset]
+                value_start = token_start + separator_offset + 1
+                normalized_label = label.strip().lower().replace("-", "_")
+                if (
+                    normalized_label in _KNOWN_SENSITIVE_KEY_LABELS
+                    and not (
+                        any(value_start <= start <= token_end for start in sensitive_starts)
+                        or any(
+                            start >= token_end and text[token_end:start].strip() == ""
+                            for start in sensitive_starts
+                        )
+                    )
+                ):
+                    return ()
+
+    return ((line_start, first_tab), (message_start, message_end))
 
 
 def _classify_text_block(
@@ -215,6 +376,42 @@ def _classify_text_block(
                 reserved.append((sub_s, sub_e, "sensitive", cat))
                 occupied.append((sub_s, sub_e))
 
+    dropped_lines: set[int] = set()
+    if not in_question:
+        source_offset = 0
+        for line_no, raw_line in enumerate(text.splitlines(keepends=True), 1):
+            line_text = raw_line.rstrip("\r\n")
+            line_start = source_offset
+            line_end = source_offset + len(line_text)
+            source_offset += len(raw_line)
+            if not line_text.strip():
+                continue
+            sensitive_starts = {
+                start
+                for start, end, kind, _category in reserved
+                if kind == "sensitive" and start < line_end and end > line_start
+            }
+            drop_ranges = _structured_tsv_drop_ranges(
+                text,
+                line_start=line_start,
+                line_end=line_end,
+                occupied=occupied,
+                sensitive_starts=sensitive_starts,
+            )
+            if not drop_ranges:
+                continue
+            for range_start, range_end in drop_ranges:
+                for start, end in _subtract_intervals(range_start, range_end, occupied):
+                    while start < end and text[start].isspace():
+                        start += 1
+                    while end > start and text[end - 1].isspace():
+                        end -= 1
+                    if end <= start:
+                        continue
+                    reserved.append((start, end, "dropped_non_diagnostic", None))
+                    occupied.append((start, end))
+            dropped_lines.add(line_no)
+
     # Apply explicit manual REMOVE spans to remaining uncovered slices.
     for ms, me in sorted(manual_removals):
         clamped_s = max(0, ms)
@@ -239,7 +436,8 @@ def _classify_text_block(
             continue
 
         record_idx += 1
-        line_diag: dict[str, Any] = {}
+        line_record_idx = record_idx
+        line_diagnostics: list[tuple[str, Any, int, int]] = []
         line_segments: list[TerminalSegment] = []
 
         # Collect pre-reserved segments intersecting this line (clipped strictly to this line).
@@ -261,6 +459,11 @@ def _classify_text_block(
                             ),
                             in_question=in_question,
                             category=rcat,
+                            drop_reason=(
+                                "structured_tsv_non_diagnostic"
+                                if rkind == "dropped_non_diagnostic"
+                                else None
+                            ),
                             raw_text=text[cs:ce],
                         )
                     )
@@ -281,7 +484,7 @@ def _classify_text_block(
                 parsed_kv = _parse_diagnostic_token(tok)
                 if parsed_kv is not None:
                     dkey, dval = parsed_kv
-                    line_diag[dkey] = dval
+                    line_diagnostics.append((dkey, dval, ts, te))
                     diag_count += 1
                     line_segments.append(
                         TerminalSegment(
@@ -345,6 +548,65 @@ def _classify_text_block(
                         )
                     )
 
+        diagnostic_groups, ambiguous_diagnostics = _group_ordered_diagnostics(line_diagnostics)
+        if ambiguous_diagnostics:
+            issues.append(
+                IssueRef(
+                    code="ambiguous_same_line_diagnostics",
+                    section="coverage",
+                    severity="review",
+                    source=source_id,
+                    record=line_record_idx,
+                    line=line_no,
+                )
+            )
+            # The public envelope cannot represent duplicate keys inside one
+            # record. Keep every recognized diagnostic token in its own
+            # minimal record so an unapprovable REVIEW candidate never drops
+            # evidence or invents a mixed status/error association.
+            diagnostic_groups = [[item] for item in line_diagnostics]
+            group_by_start = {
+                item[2]: group_index
+                for group_index, group in enumerate(diagnostic_groups)
+                for item in group
+            }
+            for segment_index, segment in enumerate(line_segments):
+                span = segment.location.span
+                if segment.kind != "diagnostic_kv" or span is None:
+                    continue
+                group_index = group_by_start.get(span.start)
+                if group_index is None:
+                    continue
+                line_segments[segment_index] = replace(
+                    segment,
+                    location=replace(
+                        segment.location,
+                        record=line_record_idx + group_index,
+                    ),
+                )
+            record_idx += len(diagnostic_groups) - 1
+        elif len(diagnostic_groups) > 1:
+            group_by_start = {
+                token[2]: group_index
+                for group_index, group in enumerate(diagnostic_groups)
+                for token in group
+            }
+            for segment_index, segment in enumerate(line_segments):
+                span = segment.location.span
+                if segment.kind != "diagnostic_kv" or span is None:
+                    continue
+                group_index = group_by_start.get(span.start)
+                if group_index is None:
+                    continue
+                line_segments[segment_index] = replace(
+                    segment,
+                    location=replace(
+                        segment.location,
+                        record=line_record_idx + group_index,
+                    ),
+                )
+            record_idx += len(diagnostic_groups) - 1
+
         line_segments.sort(
             key=lambda seg: (
                 seg.location.span.start if seg.location.span else 0,
@@ -352,29 +614,42 @@ def _classify_text_block(
             )
         )
         segments.extend(line_segments)
+        if line_no in dropped_lines:
+            issues.append(
+                IssueRef(
+                    code="structured_terminal_non_diagnostic_dropped",
+                    section="coverage",
+                    severity="info",
+                    source=source_id,
+                    record=line_record_idx,
+                    line=line_no,
+                )
+            )
 
         if not in_question:
-            if line_diag:
-                records.append(
-                    Record(
-                        location=Location(
-                            source=source_id,
-                            record=record_idx,
-                            line=line_no,
-                            span=TextSpan(start=line_start, end=line_end),
-                        ),
-                        kind=RecordKind.TERMINAL_LINE,
-                        raw_text=line_str,
-                        raw_fields={"line_no": line_no, "tokens": dict(line_diag)},
-                        public_fields=line_diag,
+            if line_diagnostics:
+                for group_index, group in enumerate(diagnostic_groups):
+                    fields = {key: value for key, value, _start, _end in group}
+                    records.append(
+                        Record(
+                            location=Location(
+                                source=source_id,
+                                record=line_record_idx + group_index,
+                                line=line_no,
+                                span=TextSpan(start=line_start, end=line_end),
+                            ),
+                            kind=RecordKind.TERMINAL_LINE,
+                            raw_text=line_str,
+                            raw_fields={"line_no": line_no, "tokens": fields},
+                            public_fields=fields,
+                        )
                     )
-                )
             else:
                 records.append(
                     Record(
                         location=Location(
                             source=source_id,
-                            record=record_idx,
+                            record=line_record_idx,
                             line=line_no,
                             span=TextSpan(start=line_start, end=line_end),
                         ),
@@ -480,7 +755,11 @@ def parse_terminal_source(
             )
         )
 
-    status = SectionStatus.REVIEW if issues else SectionStatus.PASS
+    status = (
+        SectionStatus.REVIEW
+        if any(issue.severity in {"review", "fail", "error"} for issue in issues)
+        else SectionStatus.PASS
+    )
     reason_codes = tuple(dict.fromkeys(i.code for i in issues)) if issues else ("terminal_parsed",)
 
     return ParsedTerminalResult(

@@ -54,7 +54,6 @@ _NON_HOST_EXTENSIONS: frozenset[str] = frozenset(
 _EMPTY_PLACEHOLDERS: frozenset[str] = frozenset(
     {"", "-", "n/a", "null", "none", "[removed]", "[redacted]"}
 )
-
 # Windows path (quoted with spaces or unquoted; supports single or JSON-escaped double backslashes & Unicode).
 _WIN_PATH_QUOTED_RE = re.compile(
     r'(?P<q>["\'])(?P<path>[A-Za-z]:(?:\\\\|\\)[^"\'\r\n<>|*?:]+)(?P=q)'
@@ -73,6 +72,25 @@ _POSIX_PATH_QUOTED_RE = re.compile(
 _POSIX_PATH_BARE_RE = re.compile(
     rf"(?<![A-Za-z0-9_:/])(?P<path>/(?:{_POSIX_ROOTS})/[^\s\"'<>|:,;)\]]+)"
 )
+
+
+def _compile_path_scanner() -> re.Pattern[str]:
+    patterns = (
+        _WIN_PATH_QUOTED_RE,
+        _POSIX_PATH_QUOTED_RE,
+        _WIN_PATH_BARE_RE,
+        _POSIX_PATH_BARE_RE,
+    )
+    branches = []
+    for index, pattern in enumerate(patterns):
+        branch = pattern.pattern.replace("(?P<q>", f"(?P<quote_{index}>")
+        branch = branch.replace("(?P<path>", f"(?P<path_{index}>")
+        branch = branch.replace("(?P=q)", f"(?P=quote_{index})")
+        branches.append(f"(?:{branch})")
+    return re.compile("|".join(branches))
+
+
+_PATH_SCAN_RE = _compile_path_scanner()
 
 # Email address (complete boundary).
 _EMAIL_RE = re.compile(
@@ -117,11 +135,14 @@ def _is_placeholder_value(value: Any, ignore_values: Collection[Any] = ()) -> bo
         stripped = value.strip().lower()
         if not stripped or stripped in _EMPTY_PLACEHOLDERS:
             return True
-        try:
-            if uuid.UUID(stripped).int == 0:
-                return True
-        except ValueError:
-            pass
+        # uuid.UUID only strips these wrappers, none of which contain a zero.
+        # Every accepted nil UUID therefore contains exactly 32 zero digits.
+        if len(stripped) >= 32 and stripped.count("0") == 32:
+            try:
+                if uuid.UUID(stripped).int == 0:
+                    return True
+            except ValueError:
+                pass
     return False
 
 
@@ -161,36 +182,53 @@ def _find_paths(
 ) -> list[tuple[int, int, str]]:
     """Find non-overlapping Windows and POSIX path spans in text."""
     candidates: list[tuple[int, int, str]] = []
-    for pattern in (
-        _WIN_PATH_QUOTED_RE,
-        _POSIX_PATH_QUOTED_RE,
-        _WIN_PATH_BARE_RE,
-        _POSIX_PATH_BARE_RE,
-    ):
-        for match in pattern.finditer(text):
-            s, e = match.span("path")
-            raw = match.group("path")
-            # Trim accidental trailing punctuation on bare paths.
-            while raw and raw[-1] in (".", ",", ";", ")", "]", "}"):
-                raw = raw[:-1]
-                e -= 1
-            if e > s:
-                candidates.append((s, e, raw))
+    for match in _PATH_SCAN_RE.finditer(text):
+        group_name = match.lastgroup
+        if group_name is None:
+            continue
+        s, e = match.span(group_name)
+        raw = match.group(group_name)
+        # Trim accidental trailing punctuation on bare paths.
+        while raw and raw[-1] in (".", ",", ";", ")", "]", "}"):
+            raw = raw[:-1]
+            e -= 1
+        if e > s:
+            candidates.append((s, e, raw))
 
     # Prefer longer enclosing matches (e.g. quoted path with spaces over bare prefix).
     candidates.sort(key=lambda item: (item[0], -(item[1] - item[0])))
     selected: list[tuple[int, int, str]] = []
+    selected_end = -1
     for s, e, raw in candidates:
-        if any(sel_s <= s and e <= sel_e for sel_s, sel_e, _ in selected):
-            continue
-        if any(not (e <= sel_s or s >= sel_e) for sel_s, sel_e, _ in selected):
+        # Candidates are ordered by start, then longest-first. Selected spans
+        # are therefore disjoint and have monotonically increasing ends, so
+        # overlap/containment is decided by the last selected end in O(1).
+        if s < selected_end:
             continue
         selected.append((s, e, raw))
+        selected_end = e
     return selected
 
 
 def _inside_any(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
     return any(s <= start and end <= e for s, e in spans)
+
+
+def _contains_char_outside_spans(
+    text: str,
+    char: str,
+    spans: list[tuple[int, int]],
+) -> bool:
+    """Find a scan trigger outside already identified path spans."""
+    position = text.find(char)
+    span_index = 0
+    while position >= 0:
+        while span_index < len(spans) and spans[span_index][1] <= position:
+            span_index += 1
+        if span_index >= len(spans) or spans[span_index][0] > position:
+            return True
+        position = text.find(char, position + 1)
+    return False
 
 
 def _is_valid_ipv4(candidate: str) -> bool:
@@ -230,9 +268,19 @@ def detect_entities_in_text(
     """
     if not text:
         return ()
+    # Paths, e-mail addresses, hostnames, and IPs all require one of these
+    # structural characters. Explicit request/user/host fields are handled by
+    # detect_entities_in_record after this raw-text scan, so this guard cannot
+    # suppress structured-field findings.
+    if not any(char in text for char in ("/", "@", ".", ":")):
+        return ()
 
     registry = file_registry if file_registry is not None else _FileIdentityRegistry()
-    allowed_set = set(allowed_basenames)
+    allowed_set = (
+        allowed_basenames
+        if type(allowed_basenames) in (set, frozenset)
+        else set(allowed_basenames)
+    )
 
     raw_hits: list[
         tuple[int, int, FindingCategory, str, ConfidenceStatus, PolicyAction, str | None]
@@ -240,7 +288,7 @@ def detect_entities_in_text(
     path_spans: list[tuple[int, int]] = []
 
     # 1. OS paths -> PATH_PREFIX (REMOVE) + FILENAME (KEEP if allowlisted else ALIAS).
-    for path_s, path_e, path_text in _find_paths(text):
+    for path_s, path_e, path_text in (_find_paths(text) if "/" in text or ":\\" in text else ()):
         path_spans.append((path_s, path_e))
         split_at, canonical, basename = _split_path_prefix_and_basename(path_text)
         file_scope = registry.scope_for(canonical)
@@ -274,7 +322,7 @@ def detect_entities_in_text(
                 )
 
     # 2. Email addresses (may intentionally overlap HOST on the domain part).
-    for match in _EMAIL_RE.finditer(text):
+    for match in (_EMAIL_RE.finditer(text) if "@" in text else ()):
         s, e = match.span()
         if _inside_any(s, e, path_spans):
             continue
@@ -290,9 +338,14 @@ def detect_entities_in_text(
             )
         )
 
+    # Dots wholly inside paths cannot produce usable IP or host findings.
+    has_scannable_dot = "." in text and (
+        not path_spans or _contains_char_outside_spans(text, ".", path_spans)
+    )
+
     # 3. IPv4 addresses (strict complete boundary).
     ip_spans: list[tuple[int, int]] = []
-    for match in _IPV4_RE.finditer(text):
+    for match in (_IPV4_RE.finditer(text) if has_scannable_dot else ()):
         token = match.group(0)
         if not _is_valid_ipv4(token):
             continue
@@ -313,7 +366,7 @@ def detect_entities_in_text(
         )
 
     # 4. IPv6 addresses (strict complete boundary).
-    for match in _IPV6_RE.finditer(text):
+    for match in (_IPV6_RE.finditer(text) if ":" in text else ()):
         token = match.group(0)
         if not _is_valid_ipv6(token):
             continue
@@ -334,7 +387,7 @@ def detect_entities_in_text(
         )
 
     # 5. Hostnames / FQDNs (excluding file extensions, path interiors, and IPv4s).
-    for match in _HOST_RE.finditer(text):
+    for match in (_HOST_RE.finditer(text) if has_scannable_dot else ()):
         s, e = match.span()
         if _inside_any(s, e, path_spans) or _inside_any(s, e, ip_spans):
             continue
@@ -380,10 +433,28 @@ def detect_entities_in_text(
     return tuple(findings)
 
 
+def _is_simple_ascii_json_string(item: Any) -> bool:
+    return (
+        type(item) is str
+        and item.isascii()
+        and item.isprintable()
+        and '"' not in item
+        and "\\" not in item
+    )
+
+
 def _locate_json_field_value_span(raw_line: str, key: str, value: Any) -> tuple[int, int] | None:
     """Locate the Unicode code-point span of a JSON field's value inside raw_line."""
-    key_patterns = [json.dumps(key, ensure_ascii=False), json.dumps(key, ensure_ascii=True)]
-    value_patterns = [json.dumps(value, ensure_ascii=False), json.dumps(value, ensure_ascii=True)]
+    key_patterns = (
+        [f'"{key}"']
+        if _is_simple_ascii_json_string(key)
+        else [json.dumps(key, ensure_ascii=False), json.dumps(key, ensure_ascii=True)]
+    )
+    value_patterns = (
+        [f'"{value}"']
+        if _is_simple_ascii_json_string(value)
+        else [json.dumps(value, ensure_ascii=False), json.dumps(value, ensure_ascii=True)]
+    )
     for kp in key_patterns:
         key_pos = raw_line.find(kp)
         if key_pos == -1:
@@ -432,7 +503,7 @@ def detect_entities_in_record(
             file_registry=file_registry,
         )
     )
-    req_set = set(request_fields)
+    req_set = request_fields if type(request_fields) in (set, frozenset) else set(request_fields)
     existing_spans = {
         (f.location.span.start, f.location.span.end, f.category)
         for f in text_findings
@@ -443,26 +514,27 @@ def detect_entities_in_record(
     for key, value in record_obj.items():
         if type(key) is not str:
             continue
-        if _is_placeholder_value(value, ignore_values=ignore_values):
-            continue
-
         target_cat: FindingCategory | None = None
         target_rule: str | None = None
         target_scope: str | None = None
+        lower_key = key.lower()
 
         if key in req_set and type(value) in (str, int):
             target_cat = FindingCategory.REQUEST_ID
             target_rule = "entity.request_id"
             target_scope = request_scope
-        elif key.lower() in DEFAULT_USER_FIELDS and type(value) is str:
+        elif lower_key in DEFAULT_USER_FIELDS and type(value) is str:
             target_cat = FindingCategory.USER_IDENTITY
             target_rule = "entity.user_field"
             target_scope = "user"
-        elif key.lower() in DEFAULT_HOST_FIELDS and type(value) is str:
+        elif lower_key in DEFAULT_HOST_FIELDS and type(value) is str:
             target_cat = FindingCategory.HOST
             target_rule = "entity.host_field"
             target_scope = "host"
         else:
+            continue
+
+        if _is_placeholder_value(value, ignore_values=ignore_values):
             continue
 
         span_pair = _locate_json_field_value_span(raw_line, key, value)

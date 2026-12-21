@@ -28,11 +28,26 @@ def _independent_recompute_request_504(case) -> Counter:
 
 
 def _independent_recompute_tb_chain(case) -> list[tuple]:
-    frames = re.findall(r'File "([^"]+)", line (\d+), in ([A-Za-z0-9_]+)', case.sources[0])
-    excs = re.findall(r"^([A-Za-z0-9_.]+Error):", case.sources[0], flags=re.MULTILINE)
-    assert len(frames) == 2 and len(excs) == 2
+    source_bytes = case.sources[0].encode("utf-8")
+    frames = re.findall(rb'File "([^"]+)", line (\d+), in ([A-Za-z0-9_]+)', source_bytes)
+    excs = re.findall(rb"^([A-Za-z0-9_.]+Error):", source_bytes, flags=re.MULTILINE)
+    relations = ["primary"]
+    for line in source_bytes.splitlines():
+        marker = line.strip()
+        if marker == b"The above exception was the direct cause of the following exception:":
+            relations.append("cause")
+        elif marker == b"During handling of the above exception, another exception occurred:":
+            relations.append("context")
+    assert len(frames) == 2 and len(excs) == 2 and len(relations) == len(excs)
     return [
-        (f"chain{i}", f[0].rsplit("/", 1)[-1], int(f[1]), f[2], excs[i])
+        (
+            f"chain{i}",
+            f[0].replace(b"\\", b"/").rsplit(b"/", 1)[-1].decode("utf-8"),
+            int(f[1]),
+            f[2].decode("ascii"),
+            excs[i].decode("ascii"),
+            relations[i],
+        )
         for i, f in enumerate(frames)
     ]
 
@@ -109,6 +124,19 @@ class V20601FamiliesCoreTests(unittest.TestCase):
         self.assertEqual(len(dev_tbs), 10)
         for case in dev_tbs:
             self.assertEqual(_independent_recompute_tb_chain(case), list(case.expected_answers))
+
+        sample_tb = dev_tbs[0]
+        cause_marker = "The above exception was the direct cause of the following exception:"
+        context_marker = "During handling of the above exception, another exception occurred:"
+        context_source = sample_tb.sources[0].replace(cause_marker, context_marker, 1)
+        context_case = replace(sample_tb, sources=(context_source,))
+        context_answers = _independent_recompute_tb_chain(context_case)
+        self.assertEqual(context_answers[1][-1], "context")
+        self.assertNotEqual(context_answers, list(sample_tb.expected_answers))
+
+        cause_again_source = context_source.replace(context_marker, cause_marker, 1)
+        cause_again_case = replace(context_case, sources=(cause_again_source,))
+        self.assertNotEqual(_independent_recompute_tb_chain(cause_again_case), context_answers)
 
         # Verify every sensitive span slices a real non-empty token inside its source.
         for case in [c for c in cases if c.split in ("dev", "validation")]:

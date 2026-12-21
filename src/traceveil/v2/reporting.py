@@ -1,7 +1,7 @@
 """Pure aggregation of privacy, utility and coverage results."""
 
 from .contracts import (
-    AuditReport, ContractError, CoverageMetrics, IssueRef, SectionResult,
+    AuditReport, ContractError, CoverageMetrics, IssueRef, REPORT_FORMAT, REPORT_FORMAT_V2, SectionResult,
     SectionStatus,
 )
 
@@ -70,6 +70,7 @@ def build_audit_report(
     mode="prepare",
     profile="mixed",
     synthetic_demo=False,
+    query_summary=None,
 ):
     """Combine the three independent sections under canonical exit precedence.
 
@@ -107,4 +108,7 @@ def build_audit_report(
         issue_count=total,
         limited=total > len(visible),
         synthetic_demo=synthetic_demo,
+        query_summary=query_summary,
+        format=REPORT_FORMAT_V2 if query_summary is not None else REPORT_FORMAT,
+        version=2 if query_summary is not None else 1,
     )

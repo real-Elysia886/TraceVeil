@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import random
+from collections.abc import Sequence
 from typing import Any
 
 from .bench_spec import (
@@ -134,7 +135,8 @@ def _gen_req_interleaved(index: int, rng: random.Random, seed: int) -> GroundTru
     app.marked(req_fail, "request_id")
     app.text(f'","event":{json.dumps(fail_event)},"line":{fail_line},"file":"')
     app.marked(path_prefix, "path_prefix")
-    app.text('client.py"}\n')
+    app.marked("client.py", "filename")
+    app.text('"}\n')
 
     gw_text, gw_spans = gw.build()
     app_text, app_spans = app.build()
@@ -183,7 +185,8 @@ def _gen_req_retry(index: int, rng: random.Random, seed: int) -> GroundTruthCase
     app.marked(req_fail, "request_id")
     app.text(f'","event":{json.dumps(event)},"line":{line1},"file":"')
     app.marked(path_prefix, "path_prefix")
-    app.text('client.py"}\n')
+    app.marked("client.py", "filename")
+    app.text('"}\n')
     _render_json_line(app, [("req", req_fail, "request_id"), ("event", event, None), ("line", line2, None)])
     _render_json_line(app, [("req", req_ok, "request_id"), ("event", "RetryOK", None), ("line", 99, None)])
 
@@ -269,7 +272,8 @@ def _gen_tb_chain(index: int, rng: random.Random, seed: int) -> GroundTruthCase:
     b = _SourceBuilder(1)
     b.text("Traceback (most recent call last):\n  File \"")
     b.marked(p1, "path_prefix")
-    b.text(f'repo.py", line {l1}, in load_order\n')
+    b.marked("repo.py", "filename")
+    b.text(f'", line {l1}, in load_order\n')
     b.text("    connect(\"")
     b.marked(host, "host")
     b.text("\")\n")
@@ -277,7 +281,8 @@ def _gen_tb_chain(index: int, rng: random.Random, seed: int) -> GroundTruthCase:
     b.text("The above exception was the direct cause of the following exception:\n\n")
     b.text("Traceback (most recent call last):\n  File \"")
     b.marked(p2, "path_prefix")
-    b.text(f'handler.py", line {l2}, in handle_request\n')
+    b.marked("handler.py", "filename")
+    b.text(f'", line {l2}, in handle_request\n')
     b.text("    raise RuntimeError()\n")
     b.text(f"{exc2}: checkout failed\n")
 
@@ -294,8 +299,8 @@ def _gen_tb_chain(index: int, rng: random.Random, seed: int) -> GroundTruthCase:
         preserved_fields=("exception_type", "line", "frame_order"),
         applicable_queries=("traceback_chain",),
         expected_answers=(
-            ("chain0", "repo.py", l1, "load_order", exc1),
-            ("chain1", "handler.py", l2, "handle_request", exc2),
+            ("chain0", "repo.py", l1, "load_order", exc1, "primary"),
+            ("chain1", "handler.py", l2, "handle_request", exc2, "cause"),
         ),
         expected_exit_code=0,
         synthetic=True,
@@ -314,11 +319,13 @@ def _gen_tb_same_basename(index: int, rng: random.Random, seed: int) -> GroundTr
     b = _SourceBuilder(1)
     b.text('Traceback (most recent call last):\n  File "')
     b.marked(prefix_a, "path_prefix")
-    b.text(f'client.py", line {l1}, in charge\n')
+    b.marked("client.py", "filename")
+    b.text(f'", line {l1}, in charge\n')
     b.text("    return send()\n")
     b.text('  File "')
     b.marked(prefix_b, "path_prefix")
-    b.text(f'client.py", line {l2}, in send\n')
+    b.marked("client.py", "filename")
+    b.text(f'", line {l2}, in send\n')
     b.text("    raise TimeoutError()\n")
     b.text(f"{exc}: downstream timeout\n")
 
@@ -355,13 +362,15 @@ def _gen_tb_recursive(index: int, rng: random.Random, seed: int) -> GroundTruthC
     b = _SourceBuilder(1)
     b.text('Traceback (most recent call last):\n  File "')
     b.marked(prefix, "path_prefix")
-    b.text(f'entry.py", line {l_entry}, in run\n')
+    b.marked("entry.py", "filename")
+    b.text(f'", line {l_entry}, in run\n')
     b.text("    walk(node)\n")
     expected_frames: list[tuple[Any, ...]] = [("entry.py", l_entry, "run")]
     for _ in range(depth):
         b.text('  File "')
         b.marked(prefix, "path_prefix")
-        b.text(f'walk.py", line {l_rec}, in walk\n')
+        b.marked("walk.py", "filename")
+        b.text(f'", line {l_rec}, in walk\n')
         b.text("    walk(child)\n")
         expected_frames.append(("walk.py", l_rec, "walk"))
     b.text("RecursionError: maximum recursion depth exceeded\n")
@@ -395,16 +404,36 @@ _GENERATORS = {
 }
 
 
-def generate_request_and_traceback_families(*, seed: int = 20261216) -> tuple[GroundTruthCase, ...]:
+def generate_request_and_traceback_families(
+    *,
+    seed: int = 20261216,
+    splits: Sequence[str] | None = None,
+) -> tuple[GroundTruthCase, ...]:
     """Deterministically generate all 60 request & traceback benchmark cases (6 families x 10)."""
     if type(seed) is not int:
         raise BenchSpecError("invalid_seed")
+    if splits is None:
+        selected_splits = frozenset({"dev", "validation", "frozen"})
+    else:
+        if isinstance(splits, (str, bytes)):
+            raise BenchSpecError("invalid_splits")
+        try:
+            selected_splits = frozenset(splits)
+        except TypeError:
+            raise BenchSpecError("invalid_splits") from None
+        if not selected_splits or any(
+            type(split) is not str or split not in {"dev", "validation", "frozen"}
+            for split in selected_splits
+        ):
+            raise BenchSpecError("invalid_splits")
     manifest = default_bench_manifest()
     fam_specs = {f.family_id: f for f in manifest.families}
 
     cases: list[GroundTruthCase] = []
     for family_id in CORE_FAMILY_IDS:
         spec = fam_specs[family_id]
+        if spec.split not in selected_splits:
+            continue
         gen_fn = _GENERATORS[family_id]
         fam_rng = random.Random(f"{seed}:{family_id}:{spec.seed}")
         for idx in range(spec.case_count):

@@ -82,6 +82,9 @@ SECRET_KEYS: frozenset[str] = frozenset(
 ALL_HIGH_RISK_KEYS: frozenset[str] = (
     AUTH_HEADER_KEYS | PASSWORD_KEYS | SESSION_KEYS | SECRET_KEYS
 )
+_ASCII_HIGH_RISK_KEY_VARIANTS = frozenset(
+    ALL_HIGH_RISK_KEYS | {key.replace("_", "-") for key in ALL_HIGH_RISK_KEYS}
+)
 
 _SAFE_REMOVED_PLACEHOLDERS: frozenset[str] = frozenset(
     {
@@ -144,10 +147,54 @@ _KV_ASSIGN_RE = re.compile(
     rf"|[^\s,;}}\]\)\"']+"
     rf")"
 )
-
+_KV_ALLOWED_KEY_RE = re.compile(rf"(?i)(?:{_KEY_ALTERNATION})\Z")
+_CANDIDATE_KV_KEY_RE = re.compile(
+    r'(?i)(?<![A-Za-z0-9_-])'
+    r'(?P<qkey>"[A-Za-z][A-Za-z0-9_-]{2,18}"|'
+    r"'[A-Za-z][A-Za-z0-9_-]{2,18}'|"
+    r'[A-Za-z][A-Za-z0-9_-]{2,18})\s*(?P<sep>[:=])\s*'
+)
+_KV_VAL_RE = re.compile(
+    r'(?P<val>"(?:[^"\\\r\n]|\\.)*"|'
+    r"'(?:[^'\\\r\n]|\\.)*'|"
+    r'\[(?:REMOVED|REDACTED)\]|<(?:REMOVED|REDACTED)>|'
+    r'(?:Bearer|Basic|Token|Digest)\s+[A-Za-z0-9._~+/=-]{4,}|'
+    r'[^\s,;}}\]\)"\']+)',
+    re.IGNORECASE,
+)
+_KV_ROOT_RE = re.compile(r"(?i)(?:auth|pass|pwd|cookie|session|token|key|secret|jwt)")
 # Standalone Bearer / Basic auth scheme outside an explicit key.
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
+)
+_AUTH_HINT_RE = re.compile(r"(?i)bearer|basic")
+
+# Every detector branch below has one of these literal triggers on the ASCII
+# fast path. Unicode text deliberately bypasses this guard because the generic
+# key scanner accepts non-ASCII key names and must retain full coverage.
+_ASCII_SECRET_HINTS = (
+    "-----begin ",
+    "://",
+    ";",
+    "auth",
+    "pass",
+    "pwd",
+    "cookie",
+    "session",
+    "token",
+    "key",
+    "secret",
+    "jwt",
+    "bearer",
+    "basic",
+    "eyj",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "akia",
+    "sk-",
 )
 
 # High-confidence structured token shapes (JWT 3-part base64url, prefixed API tokens).
@@ -164,6 +211,14 @@ _STRUCTURED_TOKEN_RE = re.compile(
 
 
 def _normalize_key(raw_key: str) -> str:
+    if (
+        raw_key
+        and raw_key[0] not in "\"'"
+        and raw_key[-1] not in "\"'"
+        and not raw_key[0].isspace()
+        and not raw_key[-1].isspace()
+    ):
+        return raw_key.lower().replace("-", "_")
     return raw_key.strip("\"'").strip().lower().replace("-", "_")
 
 
@@ -198,6 +253,15 @@ def _is_enclosed(start: int, end: int, outer_spans: Sequence[tuple[int, int]]) -
     return any(o_start <= start and end <= o_end for o_start, o_end in outer_spans)
 
 
+def _json_default(value: Any) -> Any:
+    """Convert immutable JSON containers back to encoder-supported containers."""
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, tuple):
+        return list(value)
+    raise TypeError
+
+
 def detect_high_risk_in_text(
     text: str,
     *,
@@ -212,6 +276,10 @@ def detect_high_risk_in_text(
     """
     if not text:
         return ()
+    if text.isascii():
+        lowered = text.lower()
+        if not any(hint in lowered for hint in _ASCII_SECRET_HINTS):
+            return ()
 
     raw_hits: list[
         tuple[int, int, FindingCategory, str, ConfidenceStatus, PolicyAction, str]
@@ -219,49 +287,52 @@ def detect_high_risk_in_text(
     enclosing_spans: list[tuple[int, int]] = []
 
     # 1. Multiline private key / PEM blocks (closed -> REMOVE, unclosed -> REVIEW).
-    search_pos = 0
-    while True:
-        begin_match = _PEM_BEGIN_RE.search(text, search_pos)
-        if not begin_match:
-            break
-        end_match = _PEM_END_RE.search(text, begin_match.end())
-        if end_match:
-            span_start, span_end = begin_match.start(), end_match.end()
-            enclosing_spans.append((span_start, span_end))
-            raw_hits.append(
-                (
-                    span_start,
-                    span_end,
-                    FindingCategory.PRIVATE_KEY,
-                    "secret.pem_block",
-                    ConfidenceStatus.CONFIRMED,
-                    PolicyAction.REMOVE,
-                    "private_key",
+    if "-----BEGIN " in text:
+        search_pos = 0
+        while True:
+            begin_match = _PEM_BEGIN_RE.search(text, search_pos)
+            if not begin_match:
+                break
+            end_match = _PEM_END_RE.search(text, begin_match.end())
+            if end_match:
+                span_start, span_end = begin_match.start(), end_match.end()
+                enclosing_spans.append((span_start, span_end))
+                raw_hits.append(
+                    (
+                        span_start,
+                        span_end,
+                        FindingCategory.PRIVATE_KEY,
+                        "secret.pem_block",
+                        ConfidenceStatus.CONFIRMED,
+                        PolicyAction.REMOVE,
+                        "private_key",
+                    )
                 )
-            )
-            search_pos = end_match.end()
-        else:
-            # Unclosed multiline block MUST go to review and cannot be released.
-            span_start, span_end = begin_match.start(), len(text)
-            enclosing_spans.append((span_start, span_end))
-            raw_hits.append(
-                (
-                    span_start,
-                    span_end,
-                    FindingCategory.UNCLOSED_BLOCK,
-                    "secret.unclosed_pem_block",
-                    ConfidenceStatus.NEEDS_REVIEW,
-                    PolicyAction.REVIEW,
-                    "private_key",
+                search_pos = end_match.end()
+            else:
+                # Unclosed multiline key blocks still require review.
+                span_start, span_end = begin_match.start(), len(text)
+                enclosing_spans.append((span_start, span_end))
+                raw_hits.append(
+                    (
+                        span_start,
+                        span_end,
+                        FindingCategory.UNCLOSED_BLOCK,
+                        "secret.unclosed_pem_block",
+                        ConfidenceStatus.NEEDS_REVIEW,
+                        PolicyAction.REVIEW,
+                        "private_key",
+                    )
                 )
-            )
-            break
+                break
 
     # 2. Connection strings with embedded credentials (whole URI/connection string).
     for pattern, rule_id in (
         (_CONN_URI_RE, "secret.connection_uri"),
         (_CONN_KV_RE, "secret.connection_kv"),
     ):
+        if (pattern is _CONN_URI_RE and "://" not in text) or (pattern is _CONN_KV_RE and ";" not in text):
+            continue
         for match in pattern.finditer(text):
             s, e = match.span()
             if _is_enclosed(s, e, enclosing_spans):
@@ -281,43 +352,64 @@ def detect_high_risk_in_text(
 
     # 3. Restricted high-risk key-value assignments (covers JSON, headers, and k=v text).
     kv_value_spans: list[tuple[int, int]] = []
-    for match in _KV_ASSIGN_RE.finditer(text):
-        full_s, full_e = match.span()
-        if _is_enclosed(full_s, full_e, enclosing_spans):
-            continue
-        raw_val = match.group("val")
-        if _is_safe_placeholder(raw_val):
-            continue
-        norm_key = _normalize_key(match.group("qkey"))
-        if norm_key not in ALL_HIGH_RISK_KEYS:
-            continue
-        val_s, val_e = match.span("val")
-        inner_s, inner_e = _strip_quotes_span(text, val_s, val_e)
-        if inner_e <= inner_s:
-            continue
-        category = _category_for_key(norm_key)
-        rule_id = (
-            "secret.auth_header"
-            if category is FindingCategory.AUTH_HEADER
-            else "secret.key_value"
-        )
-        kv_value_spans.append((inner_s, inner_e))
-        raw_hits.append(
-            (
-                inner_s,
-                inner_e,
-                category,
-                rule_id,
-                ConfidenceStatus.CONFIRMED,
-                PolicyAction.REMOVE,
-                norm_key,
-            )
-        )
+    if not text.isascii() or _KV_ROOT_RE.search(text):
+        position = 0
+        text_length = len(text)
+        while position < text_length:
+            match = _CANDIDATE_KV_KEY_RE.search(text, position)
+            if match is None:
+                break
+            raw_key = match.group("qkey").strip("\"'")
+            if raw_key.isascii():
+                if raw_key.lower() not in _ASCII_HIGH_RISK_KEY_VARIANTS:
+                    position = match.end()
+                    continue
+                norm_key = _normalize_key(raw_key)
+            else:
+                if _KV_ALLOWED_KEY_RE.fullmatch(raw_key) is None:
+                    position = match.end()
+                    continue
+                norm_key = _normalize_key(raw_key)
+            value_match = _KV_VAL_RE.match(text, match.end())
+            if value_match is None:
+                position = match.end()
+                continue
+            full_s, full_e = match.start(), value_match.end()
+            if _is_enclosed(full_s, full_e, enclosing_spans):
+                position = value_match.end()
+                continue
+            raw_val = value_match.group("val")
+            if _is_safe_placeholder(raw_val):
+                position = value_match.end()
+                continue
+            val_s, val_e = value_match.span("val")
+            inner_s, inner_e = _strip_quotes_span(text, val_s, val_e)
+            if inner_e > inner_s:
+                category = _category_for_key(norm_key)
+                rule_id = (
+                    "secret.auth_header"
+                    if category is FindingCategory.AUTH_HEADER
+                    else "secret.key_value"
+                )
+                kv_value_spans.append((inner_s, inner_e))
+                raw_hits.append(
+                    (
+                        inner_s,
+                        inner_e,
+                        category,
+                        rule_id,
+                        ConfidenceStatus.CONFIRMED,
+                        PolicyAction.REMOVE,
+                        norm_key,
+                    )
+                )
+            position = value_match.end()
 
     covered = enclosing_spans + kv_value_spans
 
     # 4. Standalone Bearer / Basic auth tokens outside already covered spans.
-    for match in _AUTH_SCHEME_RE.finditer(text):
+    auth_matches = _AUTH_SCHEME_RE.finditer(text) if _AUTH_HINT_RE.search(text) else ()
+    for match in auth_matches:
         s, e = match.span()
         if _is_enclosed(s, e, covered):
             continue
@@ -335,22 +427,23 @@ def detect_high_risk_in_text(
         )
 
     # 5. Structured high-confidence tokens (JWT, prefixed API keys).
-    for match in _STRUCTURED_TOKEN_RE.finditer(text):
-        s, e = match.span()
-        if _is_enclosed(s, e, covered):
-            continue
-        covered.append((s, e))
-        raw_hits.append(
-            (
-                s,
-                e,
-                FindingCategory.SECRET,
-                "secret.token_pattern",
-                ConfidenceStatus.CONFIRMED,
-                PolicyAction.REMOVE,
-                "token",
+    if any(marker in text for marker in ("eyJ", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AKIA", "sk-")):
+        for match in _STRUCTURED_TOKEN_RE.finditer(text):
+            s, e = match.span()
+            if _is_enclosed(s, e, covered):
+                continue
+            covered.append((s, e))
+            raw_hits.append(
+                (
+                    s,
+                    e,
+                    FindingCategory.SECRET,
+                    "secret.token_pattern",
+                    ConfidenceStatus.CONFIRMED,
+                    PolicyAction.REMOVE,
+                    "token",
+                )
             )
-        )
 
     raw_hits.sort(key=lambda item: (item[0], item[1], item[3]))
     findings: list[Finding] = []
@@ -413,13 +506,27 @@ def detect_high_risk_in_record(
         if _is_safe_placeholder(rendered_val):
             continue
         # Locate raw JSON-encoded token for this value inside raw_line.
-        encoded = json.dumps(value, ensure_ascii=False)
+        simple_ascii_value = (
+            type(value) is str
+            and value.isascii()
+            and value.isprintable()
+            and '"' not in value
+            and "\\" not in value
+        )
+        if simple_ascii_value:
+            encoded = f'"{value}"'
+        else:
+            encoded = json.dumps(value, ensure_ascii=False, default=_json_default)
         pos = raw_line.find(encoded)
         if pos == -1:
-            encoded_ascii = json.dumps(value, ensure_ascii=True)
-            pos = raw_line.find(encoded_ascii)
-            if pos != -1:
-                encoded = encoded_ascii
+            if simple_ascii_value:
+                encoded = json.dumps(value, ensure_ascii=False, default=_json_default)
+                pos = raw_line.find(encoded)
+            if pos == -1:
+                encoded_ascii = json.dumps(value, ensure_ascii=True, default=_json_default)
+                pos = raw_line.find(encoded_ascii)
+                if pos != -1:
+                    encoded = encoded_ascii
         if pos == -1:
             continue
         val_s, val_e = _strip_quotes_span(raw_line, pos, pos + len(encoded))
