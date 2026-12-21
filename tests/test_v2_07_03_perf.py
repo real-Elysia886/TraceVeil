@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import platform
 import unittest
 
 from traceveil.v2.perf_bench import (
     PerfSampleRun,
     TARGET_SAMPLE_BYTES,
+    _expected_memory_metric,
     build_1mib_representative_sample,
     get_process_peak_memory_mib,
     nearest_rank_percentile,
@@ -25,6 +27,8 @@ class V20703PerfBenchTests(unittest.TestCase):
 
         # Simulate 30 runs where run #17 fails -> failed_runs == 1, valid_runs == 29, never silently dropped!
         runs = []
+        memory_metric = _expected_memory_metric(platform.system())
+        self.assertIsNotNone(memory_metric, "unsupported test platform")
         for idx in range(1, 31):
             if idx == 17:
                 runs.append(
@@ -52,7 +56,7 @@ class V20703PerfBenchTests(unittest.TestCase):
                         verify_ms=float(idx) * 3.0,
                         total_ms=float(idx) * 6.0,
                         peak_memory_mib=40.0 + idx * 0.1,
-                        memory_metric="windows_peak_working_set_mib",
+                        memory_metric=memory_metric,
                     )
                 )
 
