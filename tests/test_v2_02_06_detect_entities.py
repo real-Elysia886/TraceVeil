@@ -144,6 +144,13 @@ class V20206DetectEntitiesTests(unittest.TestCase):
         self.assertEqual(s1, s2)
         self.assertNotEqual(s1, s3)
 
+    def test_url_email_and_host_inside_known_field_are_not_skipped(self):
+        raw = '{"authorization":"https://alice@example.test/path"}'
+        findings = detect_entities_in_record(json.loads(raw), raw)
+        categories = {finding.category for finding in findings}
+        self.assertIn(FindingCategory.EMAIL, categories)
+        self.assertIn(FindingCategory.HOST, categories)
+
 
 if __name__ == "__main__":
     unittest.main()

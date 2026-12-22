@@ -282,8 +282,10 @@ def measure_in_current_process(
             file_input(app_path, declared_kind=InputKind.REQUEST_JSONL),
         ]
     )
+    observed_source_bytes = sum(len(src.raw_bytes) for src in sources)
+    observed_source_sha256 = hashlib.sha256(b"".join(src.raw_bytes for src in sources)).hexdigest()
     adapted_request_sources = {
-        src.source_id: (src, adapt_jsonl_source(src), DEFAULT_REQUEST_CONFIG)
+        src.source_id: (src, adapt_jsonl_source(src, _fast=True), DEFAULT_REQUEST_CONFIG)
         for src in sources
         if src.declared_kind is InputKind.REQUEST_JSONL
     }
@@ -305,6 +307,7 @@ def measure_in_current_process(
         profile="request",
         allowed_basenames={"client.py"},
         _adapted_request_sources=adapted_request_sources,
+        _validate_adapter_cache=True,
     )
     t3 = time.perf_counter()
 
@@ -320,6 +323,8 @@ def measure_in_current_process(
         "peak_memory_mib": round(peak_mib, 3) if peak_mib is not None else None,
         "memory_metric": mem_metric,
         "error_code": None if audit.exit_code == 0 else f"audit_exit_{audit.exit_code}",
+        "source_bytes": observed_source_bytes,
+        "source_sha256": observed_source_sha256,
     }
 
 
@@ -378,6 +383,10 @@ def _run_one_isolated_subprocess(
         data = json.loads(proc.stdout)
     except ValueError:
         return PerfSampleRun(run_index, False, None, None, None, None, None, None, "unavailable", "invalid_json")
+
+    if execution_records is not None and execution_records:
+        execution_records[-1]["source_bytes"] = data.get("source_bytes")
+        execution_records[-1]["source_sha256"] = data.get("source_sha256")
 
     return PerfSampleRun(
         run_index=run_index,
@@ -762,7 +771,7 @@ def _execution_source_proof_valid(report: Mapping[str, Any], semantic: Any) -> b
     proof = report.get("execution_source_proof")
     required = {
         "format", "report_path", "report_payload_sha256", "source_tree_sha256",
-        "sample_sha256", "candidate_output_sha256", "audit_report_sha256",
+        "sample_bytes", "sample_sha256", "candidate_output_sha256", "audit_report_sha256",
         "prepare_exit_code", "audit_exit_code", "execution_source", "execution_synthetic",
         "run_execution_proof_sha256",
     }
@@ -775,6 +784,7 @@ def _execution_source_proof_valid(report: Mapping[str, Any], semantic: Any) -> b
         or not Path(path_value).is_absolute()
         or proof.get("execution_source") != "traceveil.cli.prepare-audit-subprocess"
         or proof.get("execution_synthetic") is not False
+        or proof.get("sample_bytes") != LOCKED_SAMPLE_BYTES
         or proof.get("sample_sha256") != LOCKED_SAMPLE_COMBINED_SHA256
         or type(semantic) is not dict
         or proof.get("candidate_output_sha256") != semantic.get("candidate_output_sha256")
@@ -797,7 +807,10 @@ def _execution_source_proof_valid(report: Mapping[str, Any], semantic: Any) -> b
     for index, (execution, row) in enumerate(zip(execution_records, raw_runs, strict=True), start=1):
         if (
             type(execution) is not dict
-            or set(execution) != {"run_index", "return_code", "stdout_sha256", "stdout_payload"}
+            or set(execution) != {
+                "run_index", "return_code", "stdout_sha256", "stdout_payload",
+                "source_bytes", "source_sha256",
+            }
             or execution.get("run_index") != index
             or execution.get("return_code") != 0
             or type(execution.get("stdout_sha256")) is not str
@@ -805,6 +818,9 @@ def _execution_source_proof_valid(report: Mapping[str, Any], semantic: Any) -> b
             or type(execution.get("stdout_payload")) is not str
             or hashlib.sha256(execution["stdout_payload"].encode("utf-8")).hexdigest()
             != execution["stdout_sha256"]
+            or execution.get("source_bytes") != LOCKED_SAMPLE_BYTES
+            or type(execution.get("source_sha256")) is not str
+            or execution.get("source_sha256") != LOCKED_SAMPLE_COMBINED_SHA256
             or type(row) is not dict
         ):
             return False

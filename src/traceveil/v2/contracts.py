@@ -609,6 +609,69 @@ class Source:
         }
 
 
+def validate_source_batch(
+    sources: Sequence[Source],
+    *,
+    question: str = "",
+    title: str = "",
+) -> tuple[Source, ...]:
+    """Validate direct ``Source`` batches against the same limits as ingestion.
+
+    ``read_sources`` already enforces these rules while constructing sources.
+    Public APIs also accept pre-built ``Source`` objects, so they must apply the
+    identical byte, line, ordering, and metadata checks before any set/dict
+    conversion can hide duplicate or non-contiguous positions.
+    """
+    if not isinstance(sources, (list, tuple)):
+        raise ContractError("invalid_sources")
+    if len(sources) > MAX_SOURCES:
+        raise ContractError("source_limit_exceeded")
+    if type(question) is not str or type(title) is not str:
+        raise ContractError("invalid_question")
+    try:
+        encoded_question = question.encode("utf-8")
+        encoded_title = title.encode("utf-8")
+    except UnicodeError:
+        raise ContractError("invalid_utf8") from None
+    if any(
+        len(line) > MAX_LINE_BYTES
+        for text in (encoded_question, encoded_title)
+        for line in text.splitlines(keepends=True)
+    ):
+        raise ContractError("line_limit_exceeded")
+    overhead = len(encoded_question) + len(encoded_title)
+    if overhead > MAX_TOTAL_INPUT_BYTES:
+        raise ContractError("input_limit_exceeded")
+    expected_ids = list(range(1, len(sources) + 1))
+    actual_ids: list[int] = []
+    total = overhead
+    checked: list[Source] = []
+    for source in sources:
+        if not isinstance(source, Source):
+            raise ContractError("invalid_sources")
+        actual_ids.append(source.source_id)
+        if type(source.raw_text) is not str or type(source.raw_bytes) is not bytes:
+            raise ContractError("invalid_source_bytes", source=source.source_id)
+        try:
+            encoded = source.raw_text.encode("utf-8")
+        except UnicodeError:
+            raise ContractError("invalid_utf8", source=source.source_id) from None
+        if encoded != source.raw_bytes:
+            raise ContractError("source_bytes_text_mismatch", source=source.source_id)
+        lines = source.raw_bytes.splitlines(keepends=True)
+        if any(len(line) > MAX_LINE_BYTES for line in lines):
+            raise ContractError("line_limit_exceeded", source=source.source_id)
+        if source.line_count != len(lines):
+            raise ContractError("line_count_mismatch", source=source.source_id)
+        total += len(source.raw_bytes)
+        if total > MAX_TOTAL_INPUT_BYTES:
+            raise ContractError("input_limit_exceeded", source=source.source_id)
+        checked.append(source)
+    if actual_ids != expected_ids:
+        raise ContractError("invalid_source_positions")
+    return tuple(checked)
+
+
 @dataclass(frozen=True, slots=True)
 class Record:
     """In-memory parsed record carrying internal raw payloads and safe coordinate metadata."""
@@ -618,6 +681,7 @@ class Record:
     raw_text: str = field(repr=False)
     raw_fields: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}), repr=False)
     public_fields: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    resolved_fields: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}), repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.location, Location):
@@ -655,6 +719,13 @@ class Record:
             record_index=self.location.record,
         )
         object.__setattr__(self, "public_fields", validated)
+        if (
+            type(self.resolved_fields) is not dict
+            and type(self.resolved_fields) is not MappingProxyType
+            and not isinstance(self.resolved_fields, Mapping)
+        ):
+            raise ContractError("invalid_resolved_fields")
+        object.__setattr__(self, "resolved_fields", _freeze_json_value(self.resolved_fields))
 
     def to_public_dict(self) -> dict[str, Any]:
         return {

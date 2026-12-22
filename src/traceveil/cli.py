@@ -174,7 +174,7 @@ def _parser():
     bench.add_argument("--suite", choices=("dev", "validation", "release"), default="dev")
     bench.add_argument("--seed", type=int, default=20261216)
     bench.add_argument("--release-manifest", help="Explicit owner-approved manifest required for --suite release.")
-    bench.add_argument("--history-dir", help="Optional directory storing non-overwriting release benchmark records.")
+    bench.add_argument("--history-dir", help="Required for --suite release. Directory storing non-overwriting release benchmark records.")
     return parser
 
 

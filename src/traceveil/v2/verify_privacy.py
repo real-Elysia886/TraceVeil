@@ -58,6 +58,7 @@ from .detect_entities import (
 )
 from .detect_secrets import (
     ALL_HIGH_RISK_KEYS,
+    _ASCII_SECRET_HINTS,
     _category_for_key,
     _normalize_key,
     _is_safe_placeholder,
@@ -108,6 +109,17 @@ _ALLOWED_RECORD_FIELDS_BY_KIND = {
     for kind, fields in ALLOWED_RECORD_FIELDS.items()
 }
 _JSON_RAW_DECODE = json.JSONDecoder().raw_decode
+_ASCII_LOWER_TABLE = str.maketrans({chr(code): chr(code + 32) for code in range(ord("A"), ord("Z") + 1)})
+
+
+def _ascii_lower_view(value: str) -> str:
+    """Return an ASCII-only lowercase comparison view.
+
+    Privacy matching deliberately avoids Unicode case folding, normalization,
+    confusable mapping, and implicit IDNA conversion.  Only EMAIL and HOST
+    targets use this view, and the original value remains stored unchanged.
+    """
+    return value.translate(_ASCII_LOWER_TABLE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1306,6 +1318,22 @@ def _extract_targets_from_sources(
                     (rec.location.line or rec.location.record, rec.raw_text, rec.raw_fields)
                     for rec in adapted.records
                 ]
+                # Dotted request bindings are resolved by the adapter into a
+                # private typed view.  Add those values as privacy targets while
+                # retaining raw top-level scanning for all other fields.
+                for rec in adapted.records:
+                    resolved = getattr(rec, "resolved_fields", {})
+                    value = resolved.get("request") if isinstance(resolved, Mapping) else None
+                    if type(value) in (str, int) and not _is_placeholder_value(value):
+                        _add_target(
+                            targets,
+                            seen,
+                            value=str(value),
+                            category=FindingCategory.REQUEST_ID,
+                            source=src.source_id,
+                            record=rec.location.record,
+                            strategy_override=("short_structured" if type(value) is int else None),
+                        )
             else:
                 all_dict = True
                 for line_no, line in enumerate(text.splitlines(), 1):
@@ -1329,7 +1357,38 @@ def _extract_targets_from_sources(
                 # the already parsed objects. PEM-containing sources retain the
                 # per-line path below because an unclosed block is line-sensitive.
                 has_pem = "-----BEGIN " in text
-                if not has_pem:
+                structured_keys = set(request_fields) | {
+                    "status", "event", "line", "file",
+                    "authorization", "proxy_authorization", "x_api_key", "x_auth_token",
+                    "auth_header", "auth_token", "password", "passwd", "pwd", "passphrase",
+                    "cookie", "session_id", "session_token", "access_token", "refresh_token",
+                    "id_token", "csrf_token", "token", "jwt", "secret", "api_key", "apikey",
+                    "private_key", "signing_key", "client_secret",
+                }
+                structured_only_source = all(
+                    type(key) is str
+                    and key.lower().replace("-", "_") in structured_keys
+                    and type(value) not in (dict, list, tuple)
+                    for _line_no, _line, obj in parsed_lines
+                    for key, value in obj.items()
+                )
+                structured_text_trigger = any(
+                    type(value) is str
+                    and key.lower().replace("-", "_") != "file"
+                    and (
+                        not value.isascii()
+                        or any(marker in value.lower() for marker in _ASCII_SECRET_HINTS)
+                        or any(char in value for char in ("/", "\\", "@", ".", ":"))
+                    )
+                    for _line_no, _line, obj in parsed_lines
+                    for key, value in obj.items()
+                    if type(key) is str and type(value) is str
+                    and (
+                        key.lower().replace("-", "_") not in ALL_HIGH_RISK_KEYS
+                        or any(char in value for char in ("/", "\\", "@", ".", ":"))
+                    )
+                )
+                if not has_pem and (not structured_only_source or structured_text_trigger):
                     raw_lines = text.splitlines(keepends=True)
                     line_starts = [0]
                     for raw_line in raw_lines:
@@ -1350,13 +1409,10 @@ def _extract_targets_from_sources(
                                 chunk_start + 1,
                             )
 
-                    secret_batches = _source_batches()
-                    # Path regexes scale with the amount of text in each call,
-                    # so retain bounded batches for entities as well. The
-                    # linear span selector still removes the old per-candidate
-                    # overlap cost inside each batch.
-                    entity_batches = _source_batches()
-                    for chunk_offset, chunk_text, chunk_start_line in secret_batches:
+                    # Run both detector families over the same bounded chunk.
+                    # This preserves absolute span rebasing while avoiding a
+                    # second join/materialization pass over every JSONL slice.
+                    for chunk_offset, chunk_text, chunk_start_line in _source_batches():
                         sec_hits = detect_high_risk_in_text(
                             chunk_text,
                             source=src.source_id,
@@ -1387,7 +1443,6 @@ def _extract_targets_from_sources(
                                 span_offset=chunk_offset,
                                 record_override=rec_idx,
                             )
-                    for chunk_offset, chunk_text, chunk_start_line in entity_batches:
                         ent_hits = detect_entities_in_text(
                             chunk_text,
                             source=src.source_id,
@@ -1506,6 +1561,15 @@ def _extract_targets_from_sources(
                                 has_unclosed = True
 
                         if norm_key == "file" and type(val) is str and val.strip():
+                            for user_match in _USER_SEGMENT_RE.finditer(val):
+                                _add_target(
+                                    targets,
+                                    seen,
+                                    value=user_match.group(1),
+                                    category=FindingCategory.USER_IDENTITY,
+                                    source=src.source_id,
+                                    record=rec_idx,
+                                )
                             separator = max(val.rfind("/"), val.rfind("\\"))
                             basename = val[separator + 1 :]
                             canonical = val.replace("\\\\", "/").replace("\\", "/")
@@ -1754,12 +1818,16 @@ class _TargetAutomaton:
                     # Advance one code point so overlapping anchor occurrences
                     # receive the same complete coverage as the automaton.
                     position += 1
-            return [
+            matched = {
                 idx
                 for idx in sorted(raw_hits)
                 if self._targets[idx].strategy == "substring"
                 or _matches_in_text(self._targets[idx], text)
-            ]
+            }
+            for idx, target in enumerate(self._targets):
+                if target.category in (FindingCategory.EMAIL, FindingCategory.HOST) and _matches_in_text(target, text):
+                    matched.add(idx)
+            return sorted(matched)
 
         edges = self._edges
         edges0 = edges[0]
@@ -1779,20 +1847,26 @@ class _TargetAutomaton:
             if out[state]:
                 raw_hits.update(out[state])
         if not raw_hits:
-            return []
+            raw_hits = set()
         # Verify exact boundary rules (ipv4/ipv6/domain) only on automaton hits.
-        confirmed: list[int] = []
+        confirmed: set[int] = set()
         for idx in sorted(raw_hits):
             target = self._targets[idx]
             if target.strategy == "substring" or _matches_in_text(target, text):
-                confirmed.append(idx)
-        return confirmed
+                confirmed.add(idx)
+        for idx, target in enumerate(self._targets):
+            if target.category in (FindingCategory.EMAIL, FindingCategory.HOST) and _matches_in_text(target, text):
+                confirmed.add(idx)
+        return sorted(confirmed)
 
 
 def _matches_in_text(target: _SensitiveTarget, text: str) -> bool:
     if not text:
         return False
     val = target.value
+    if target.category in (FindingCategory.EMAIL, FindingCategory.HOST):
+        val = _ascii_lower_view(val)
+        text = _ascii_lower_view(text)
     if target.strategy == "substring":
         return val in text
     if target.strategy == "ipv4":

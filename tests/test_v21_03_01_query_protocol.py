@@ -19,9 +19,9 @@ from traceveil.v2.service import PrepareSession, audit_candidate
 from traceveil.v2 import SHARE_FORMAT_V2 as EXPORTED_SHARE_FORMAT_V2
 
 
-def _source(text, kind=InputKind.REQUEST_JSONL):
+def _source(text, kind=InputKind.REQUEST_JSONL, source_id=1):
     raw = text.encode()
-    return Source(1, SourceOrigin.PASTE, kind, "source_1", text, raw, text.count("\n"))
+    return Source(source_id, SourceOrigin.PASTE, kind, f"source_{source_id}", text, raw, text.count("\n"))
 
 
 def _report():
@@ -141,6 +141,21 @@ class V210301QueryProtocolTests(unittest.TestCase):
         self.assertEqual(outcome.report.exit_code, ExitCode.PASS)
         self.assertEqual(outcome.report.format, REPORT_FORMAT)
         self.assertNotIn("query_summary", outcome.report.to_public_dict())
+
+    def test_nested_request_field_propagates_through_prepare_and_audit(self):
+        from traceveil.v2.adapter_jsonl import RequestJSONLConfig
+        config = RequestJSONLConfig(request_fields=("request.id",))
+        gateway = _source('{"request":{"id":"nested-r1"},"status":504}\n')
+        app = _source('{"request":{"id":"nested-r1"},"event":"TimeoutError","line":42}\n', source_id=2)
+        prepared = __import__("traceveil.v2.service", fromlist=["prepare_candidate"]).prepare_candidate(
+            [gateway, app], config=config, profile="request"
+        )
+        self.assertEqual(prepared.exit_code, ExitCode.PASS)
+        self.assertIsNotNone(prepared.snapshot)
+        audited = audit_candidate(
+            [gateway, app], prepared.snapshot.payload_bytes, config=config, profile="request"
+        )
+        self.assertEqual(audited.exit_code, ExitCode.PASS)
 
     def test_explicit_query_insufficient_evidence_returns_review_no_snapshot_or_file(self):
         query = LocalDiagnosticQuery(QueryKind.HTTP_STATUS, 502)

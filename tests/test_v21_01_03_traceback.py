@@ -18,9 +18,12 @@ _CONTEXT = "During handling of the above exception, another exception occurred:"
 _CAUSE = "The above exception was the direct cause of the following exception:"
 
 
-def _source(text: str):
+def _source(text: str, source_id: int = 1):
     (source,) = read_sources([paste_input(text, declared_kind=InputKind.PYTHON_TRACEBACK)])
-    return source
+    if source_id == 1:
+        return source
+    from dataclasses import replace
+    return replace(source, source_id=source_id, label=f"source-{source_id}")
 
 
 def _repeated_traceback(count: int, *, trailing: str = "") -> str:
@@ -72,7 +75,7 @@ class V210103TracebackTests(unittest.TestCase):
         invalid_jsonl = read_sources(
             [paste_input("{not valid json\n", declared_kind=InputKind.REQUEST_JSONL)]
         )[0]
-        over_limit_traceback = _source(_repeated_traceback(501))
+        over_limit_traceback = _source(_repeated_traceback(501), source_id=2)
         outcome = prepare_candidate(
             [invalid_jsonl, over_limit_traceback],
             envelope_format=EnvelopeFormat.JSONL,

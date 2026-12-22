@@ -159,6 +159,46 @@ def _is_regular_non_symlink_file(path: Path) -> bool:
     return stat.S_ISREG(metadata.st_mode) and not path.is_symlink()
 
 
+def _path_has_reparse_point(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    attributes = getattr(info, "st_file_attributes", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & 0x400)
+
+
+def _resolve_suite_path(manifest_file: Path, raw_suite_path: str) -> Path:
+    """Resolve a frozen suite strictly beneath the manifest directory."""
+    if type(raw_suite_path) is not str or not raw_suite_path.strip():
+        raise BenchSpecError("invalid_frozen_suite_path")
+    relative = PurePosixPath(raw_suite_path)
+    if (
+        "\\" in raw_suite_path
+        or relative.is_absolute()
+        or re.match(r"^[A-Za-z]:", raw_suite_path) is not None
+        or not relative.parts
+        or any(part in {"", ".", ".."} for part in relative.parts)
+        or relative.as_posix() != raw_suite_path
+    ):
+        raise BenchSpecError("invalid_frozen_suite_path")
+    base = manifest_file.parent.resolve()
+    candidate = base.joinpath(*relative.parts)
+    current = base
+    for part in relative.parts:
+        current = current / part
+        if _path_has_reparse_point(current):
+            raise BenchSpecError("invalid_frozen_suite_path")
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(base)
+    except (OSError, ValueError):
+        raise BenchSpecError("invalid_frozen_suite_path") from None
+    if not _is_regular_non_symlink_file(resolved):
+        raise BenchSpecError("frozen_suite_missing")
+    return resolved
+
+
 def _case_input_material(cases: Sequence[GroundTruthCase]) -> list[dict[str, Any]]:
     return [
         {
@@ -430,10 +470,7 @@ def verify_release_manifest_contents(
     if not _is_regular_non_symlink_file(manifest_file):
         raise BenchSpecError("release_manifest_missing")
     manifest = load_release_manifest(manifest_file)
-    suite_reference = Path(manifest.suite_path)
-    suite_file = suite_reference if suite_reference.is_absolute() else manifest_file.parent / suite_reference
-    if not _is_regular_non_symlink_file(suite_file):
-        raise BenchSpecError("frozen_suite_missing")
+    suite_file = _resolve_suite_path(manifest_file, manifest.suite_path)
     actual_fingerprint = compute_file_sha256(suite_file).lower()
     if actual_fingerprint != manifest.suite_fingerprint:
         raise BenchSpecError("suite_fingerprint_mismatch")
@@ -612,9 +649,7 @@ def verify_release_history_evidence(
             return invalid("manifest_file_changed")
     except BenchSpecError:
         return pending("manifest_file_unreadable")
-    suite_file = Path(manifest.suite_path)
-    if not suite_file.is_absolute():
-        suite_file = manifest_file.parent / suite_file
+    suite_file = _resolve_suite_path(manifest_file, manifest.suite_path)
     try:
         suite_data = _read_json(suite_file)
     except (OSError, ValueError):

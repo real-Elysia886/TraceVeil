@@ -297,7 +297,7 @@ def _review_issue(source_id, record_index, code):
     )
 
 
-def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG):
+def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG, _fast: bool = False):
     """Parse one declared request-JSONL Source into internal Records.
 
     Malformed declared JSONL is an atomic ERROR. Valid but incomplete or
@@ -324,9 +324,10 @@ def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG):
     offset = 0
     for record_index, physical_line in enumerate(lines, 1):
         text = physical_line.rstrip("\r\n")
+        fast_mode = bool(_fast and config == DEFAULT_REQUEST_CONFIG and text and text[0] == "{" and " " not in text and "\t" not in text)
         try:
             document = _decode_line(text)
-            members = _object_value_spans(text, _skip_space(text, 0), offset)
+            members = {} if fast_mode else _object_value_spans(text, _skip_space(text, 0), offset)
         except ContractError as error:
             return _error_result(source.source_id, error.code, record_index)
         except (ValueError, RecursionError):
@@ -336,16 +337,25 @@ def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG):
         location = Location(source.source_id, record_index, record_index, line_span)
         raw_fields = document
         public_fields = {}
+        resolved_fields = {}
 
         request_matches = []
         ambiguous_path = False
         for request_field in config.request_fields:
-            value, value_span, problem = _resolve_nested(
-                document, text, members, request_field, offset,
-            )
+            if fast_mode and "." not in request_field:
+                value, value_span, problem = (
+                    (document[request_field], None, None)
+                    if request_field in document else (None, None, None)
+                )
+            else:
+                value, value_span, problem = _resolve_nested(
+                    document, text, members, request_field, offset,
+                )
             if problem == "ambiguous_field_path":
                 ambiguous_path = True
-            elif value_span is not None:
+            elif value_span is not None or (
+                fast_mode and "." not in request_field and request_field in document
+            ):
                 request_matches.append((request_field, value, value_span))
         if ambiguous_path:
             issues.append(_review_issue(source.source_id, record_index, "ambiguous_field_path"))
@@ -360,18 +370,30 @@ def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG):
             elif type(request_value) not in (str, int):
                 issues.append(_review_issue(source.source_id, record_index, "unsupported_request_id_type"))
             else:
-                spans.append(FieldSpan(location, field_name, _span(*request_span)))
+                if request_span is not None:
+                    spans.append(FieldSpan(location, field_name, _span(*request_span)))
+                # Keep the resolved semantic value in a private, typed view.
+                # ``raw_fields`` intentionally remains the original top-level
+                # object for privacy and unknown-field scanning, while callers
+                # that consume dotted bindings use this canonical value.
+                resolved_fields["request"] = request_value
 
         for config_name, public_name, code in (
             (config.status_field, "status", "invalid_status_type"),
             (config.event_field, "event", "invalid_event_type"),
             (config.line_field, "line", "invalid_line_type"),
         ):
-            value, value_span, problem = _resolve_nested(document, text, members, config_name, offset)
+            if fast_mode and "." not in config_name:
+                value, value_span, problem = (
+                    (document[config_name], None, None)
+                    if config_name in document else (None, None, None)
+                )
+            else:
+                value, value_span, problem = _resolve_nested(document, text, members, config_name, offset)
             if problem == "ambiguous_field_path":
                 issues.append(_review_issue(source.source_id, record_index, "ambiguous_field_path"))
                 continue
-            if value_span is None:
+            if value_span is None and (not fast_mode or config_name not in document):
                 continue
             supported = (
                 type(value) is int if public_name in {"status", "line"}
@@ -390,10 +412,19 @@ def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG):
                 issues.append(_review_issue(source.source_id, record_index, "invalid_event_value"))
                 continue
             public_fields[public_name] = value
-            spans.append(FieldSpan(location, config_name, _span(*value_span)))
+            resolved_fields[public_name] = value
+            if value_span is not None:
+                spans.append(FieldSpan(location, config_name, _span(*value_span)))
 
         try:
-            record = Record(location, RecordKind.REQUEST_RECORD, text, raw_fields, public_fields)
+            record = Record(
+                location,
+                RecordKind.REQUEST_RECORD,
+                text,
+                raw_fields,
+                public_fields,
+                resolved_fields,
+            )
         except ContractError as error:
             return _error_result(source.source_id, error.code, record_index)
         records.append(record)

@@ -48,6 +48,7 @@ from .contracts import (
     Source,
     TextSpan,
     QueryKind,
+    validate_source_batch,
 )
 from .detect_entities import detect_entities_in_record, detect_entities_in_text
 from .detect_secrets import (
@@ -442,9 +443,14 @@ def _project_sources_with_cache(
                 src_uncovered = 0
                 req_field_set = set(config.request_fields)
                 diag_field_set = {config.status_field, config.event_field, config.line_field}
+                configured_roots = {
+                    field_name.split(".", 1)[0]
+                    for field_name in (*config.request_fields, *diag_field_set)
+                }
 
                 for rec in adapted.records:
                     raw_fields = rec.raw_fields
+                    resolved_fields = rec.resolved_fields
                     raw_line = rec.raw_text
                     loc = rec.location
 
@@ -488,20 +494,22 @@ def _project_sources_with_cache(
                     out_fields: dict[str, Any] = dict(rec.public_fields)
 
                     # Bind explicit request field(s) strictly typed through AliasSession.
-                    for rkey in config.request_fields:
-                        if rkey in raw_fields:
-                            rval = raw_fields[rkey]
-                            if type(rval) in (str, int) and rval != "":
-                                out_fields["request"] = alias_session.alias(
-                                    FindingCategory.REQUEST_ID, scope, rval
-                                )
-                                if track_question_values and type(rval) is str:
-                                    known_aliases.append((rval, FindingCategory.REQUEST_ID, scope))
-                            break
+                    request_value = resolved_fields.get("request")
+                    if request_value is None:
+                        for rkey in config.request_fields:
+                            if rkey in raw_fields:
+                                request_value = raw_fields[rkey]
+                                break
+                    if type(request_value) in (str, int) and request_value != "":
+                        out_fields["request"] = alias_session.alias(
+                            FindingCategory.REQUEST_ID, scope, request_value
+                        )
+                        if track_question_values and type(request_value) is str:
+                            known_aliases.append((request_value, FindingCategory.REQUEST_ID, scope))
 
                     # Process remaining keys strictly via allowlist; remove secrets; drop unknowns.
                     for key, val in raw_fields.items():
-                        if key in req_field_set or key in diag_field_set or key in _HARMLESS_DROPPED_KEYS:
+                        if key in req_field_set or key in diag_field_set or key in configured_roots or key in _HARMLESS_DROPPED_KEYS:
                             continue
                         nk = _norm_key(key)
                         if nk in ALL_HIGH_RISK_KEYS:
@@ -825,6 +833,7 @@ def project_sources(
     synthetic_demo: bool = False,
 ) -> ProjectionResult:
     """Project sources using the public uncached, fully validating path."""
+    validate_source_batch(sources, question=question)
     return _project_sources_with_cache(
         sources,
         profile=profile,

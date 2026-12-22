@@ -118,6 +118,33 @@ class ProvenanceSignatureTests(unittest.TestCase):
             self.assertEqual(read_trusted_public_key(str(raw_path)), trust_map(public_key))
             self.assertEqual(read_trusted_public_key(str(hex_path)), trust_map(public_key))
 
+    def test_identity_point_is_rejected_as_key_r_and_trusted_file(self):
+        identity = b"\x01" + bytes(31)
+        zero_scalar_signature = identity + bytes(32)
+        self.assertFalse(verify_ed25519(identity, b"synthetic", zero_scalar_signature))
+        key_id = public_key_id(identity)
+        document = {
+            "value": "synthetic",
+            "external_signature": {"key_id": key_id, "signature": zero_scalar_signature.hex()},
+        }
+        self.assertEqual(
+            verify_document_signature(
+                document,
+                domain_tag="release_frozen_suite_v1",
+                trusted_public_keys={key_id: identity},
+            )["status"],
+            "external_signature_invalid",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            raw_path = Path(directory) / "identity.raw"
+            hex_path = Path(directory) / "identity.hex"
+            raw_path.write_bytes(identity)
+            hex_path.write_text(identity.hex(), encoding="ascii", newline="\n")
+            with self.assertRaisesRegex(ValueError, "invalid_trusted_public_key"):
+                read_trusted_public_key(str(raw_path))
+            with self.assertRaisesRegex(ValueError, "invalid_trusted_public_key"):
+                read_trusted_public_key(str(hex_path))
+
 
 if __name__ == "__main__":
     unittest.main()

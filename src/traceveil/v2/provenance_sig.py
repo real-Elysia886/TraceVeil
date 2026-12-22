@@ -48,6 +48,11 @@ def _decode_point(encoded: bytes) -> tuple[int, int, int, int]:
     point = (x, y, 1, x * y % _Q)
     if _encode_point(point) != encoded:
         raise ValueError("invalid_point")
+    # The identity is a valid canonical encoding but is never a valid external
+    # Ed25519 public key or R component.  Reject it at the decoding boundary so
+    # both verification inputs cannot exploit the identity/S=0 equation.
+    if point == _IDENTITY:
+        raise ValueError("invalid_point")
     return point
 
 
@@ -216,4 +221,10 @@ def read_trusted_public_key(path: str) -> dict[str, bytes]:
         public_key = _decode_bytes(text, expected_length=32)
         if public_key is None:
             raise ValueError("invalid_trusted_public_key")
+    try:
+        decoded_point = _decode_point(public_key)
+    except (ValueError, OverflowError):
+        raise ValueError("invalid_trusted_public_key") from None
+    if decoded_point == _IDENTITY:
+        raise ValueError("invalid_trusted_public_key")
     return {public_key_id(public_key): public_key}

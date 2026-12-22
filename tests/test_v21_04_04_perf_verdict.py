@@ -296,6 +296,8 @@ class V210404PerfVerdictTests(unittest.TestCase):
                 "return_code": 0,
                 "stdout_sha256": hashlib.sha256(stdout_payload.encode("utf-8")).hexdigest(),
                 "stdout_payload": stdout_payload,
+                "source_bytes": LOCKED_SAMPLE_BYTES,
+                "source_sha256": LOCKED_SAMPLE_COMBINED_SHA256,
             })
         report["run_execution_proof"] = execution
         with tempfile.TemporaryDirectory(prefix="traceveil-signed-perf-test-") as directory:
@@ -306,6 +308,7 @@ class V210404PerfVerdictTests(unittest.TestCase):
                 "report_path": str(report_path.resolve()),
                 "report_payload_sha256": hashlib.sha256(_canonical_json_bytes(proof_payload)).hexdigest(),
                 "source_tree_sha256": _perf_source_tree_sha256(),
+                "sample_bytes": LOCKED_SAMPLE_BYTES,
                 "sample_sha256": LOCKED_SAMPLE_COMBINED_SHA256,
                 "candidate_output_sha256": report["semantic_validation"]["candidate_output_sha256"],
                 "audit_report_sha256": report["semantic_validation"]["audit_report_sha256"],

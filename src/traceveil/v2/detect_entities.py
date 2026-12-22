@@ -493,17 +493,76 @@ def detect_entities_in_record(
     Short numeric values (like status=504 or line=42) are ignored unless their
     key is explicitly configured in ``request_fields``.
     """
-    text_findings = list(
-        detect_entities_in_text(
-            raw_line,
-            source=source,
-            record=record,
-            base_line=line,
-            allowed_basenames=allowed_basenames,
-            file_registry=file_registry,
-        )
-    )
     req_set = request_fields if type(request_fields) in (set, frozenset) else set(request_fields)
+    structured_keys = req_set | {"status", "event", "line", "file"}
+    structured_only = all(
+        type(key) is str and (key in structured_keys or key.lower().replace("-", "_") in {
+            "authorization", "proxy_authorization", "x_api_key", "x_auth_token", "auth_header",
+            "auth_token", "password", "passwd", "pwd", "passphrase", "cookie", "session_id",
+            "session_token", "access_token", "refresh_token", "id_token", "csrf_token", "token",
+            "jwt", "secret", "api_key", "apikey", "private_key", "signing_key", "client_secret",
+        })
+        for key in record_obj
+    )
+    scalar_text_values = tuple(
+        value
+        for key, value in record_obj.items()
+        if type(value) is str
+        and not (type(key) is str and key.lower().replace("-", "_") == "file")
+    )
+    needs_raw_text_scan = any(
+        (not value.isascii()) or any(marker in value for marker in ("/", "\\", "@", ".", ":"))
+        for value in scalar_text_values
+    )
+    if structured_only and not needs_raw_text_scan:
+        text_findings = []
+        file_value = record_obj.get("file")
+        if type(file_value) is str and file_value:
+            file_span = _locate_json_field_value_span(raw_line, "file", file_value)
+            if file_span is not None:
+                registry = file_registry if file_registry is not None else _FileIdentityRegistry()
+                allowed_set = allowed_basenames if type(allowed_basenames) in (set, frozenset) else set(allowed_basenames)
+                for path_start, path_end, path_text in _find_paths(file_value):
+                    split_at, canonical, basename = _split_path_prefix_and_basename(path_text)
+                    scope = registry.scope_for(canonical)
+                    absolute_start = file_span[0] + path_start
+                    if split_at > 0:
+                        text_findings.append(
+                            Finding(
+                                finding_id=f"EN-{source}-{record}-{len(text_findings) + 1:04d}",
+                                location=Location(source, record, line or 1, TextSpan(absolute_start, absolute_start + split_at)),
+                                category=FindingCategory.PATH_PREFIX,
+                                rule_id="entity.path_prefix",
+                                confidence=ConfidenceStatus.CONFIRMED,
+                                suggested_action=PolicyAction.REMOVE,
+                                scope=scope,
+                            )
+                        )
+                    if basename:
+                        filename_start = absolute_start + split_at
+                        action = PolicyAction.KEEP if basename in allowed_set else PolicyAction.ALIAS
+                        text_findings.append(
+                            Finding(
+                                finding_id=f"EN-{source}-{record}-{len(text_findings) + 1:04d}",
+                                location=Location(source, record, line or 1, TextSpan(filename_start, file_span[0] + path_end)),
+                                category=FindingCategory.FILENAME,
+                                rule_id="entity.filename",
+                                confidence=ConfidenceStatus.CONFIRMED,
+                                suggested_action=action,
+                                scope=scope,
+                            )
+                        )
+    else:
+        text_findings = list(
+            detect_entities_in_text(
+                raw_line,
+                source=source,
+                record=record,
+                base_line=line,
+                allowed_basenames=allowed_basenames,
+                file_registry=file_registry,
+            )
+        )
     existing_spans = {
         (f.location.span.start, f.location.span.end, f.category)
         for f in text_findings

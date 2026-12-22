@@ -381,6 +381,7 @@ _CHALLENGE_ITEM_FIELDS = frozenset({
     "span_tp", "span_fp", "span_fn", "false_redaction_denominator", "false_redaction_count",
     "applicable_queries", "exact_query_matches", "refusal_reasons", "legacy_span_tp",
     "legacy_span_fp", "legacy_span_fn", "span_by_category", "legacy_span_by_category",
+    "candidate_sha256", "candidate_byte_length",
 })
 _CHALLENGE_ROSTER_FIELDS = frozenset({
     "case_id", "family_id", "split", "category", "expected_exit_code",
@@ -395,6 +396,7 @@ _GROUP_E_PUBLIC_FIELDS = frozenset({
     "overall", "by_family", "by_category", "annotation_schema", "legacy_annotation_schema",
     "legacy_annotation_note", "legacy_span_overall", "legacy_span_by_family", "legacy_span_by_category",
     "legacy_span_by_family_category", "span_by_category", "span_by_family_category", "case_results", "items",
+    "candidate_artifacts",
 })
 _ABC_ROLES = {
     "A": "uniform_mask_truth_spans",
@@ -494,6 +496,18 @@ def _recompute_group_e_from_items(items: Sequence[dict[str, Any]]) -> dict[str, 
             raise ValueError("invalid_refusal_reasons")
         if (row["exit_code"] == 0 and reasons) or (row["exit_code"] != 0 and not reasons):
             raise ValueError("invalid_exit_refusal_pair")
+        digest = row["candidate_sha256"]
+        byte_length = row["candidate_byte_length"]
+        if digest is None:
+            if byte_length is not None:
+                raise ValueError("invalid_candidate_artifact")
+        elif (
+            type(digest) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or type(byte_length) is not int
+            or byte_length < 1
+        ):
+            raise ValueError("invalid_candidate_artifact")
         for map_field, prefix in (("span_by_category", "span"), ("legacy_span_by_category", "legacy_span")):
             category_spans = row[map_field]
             if not isinstance(category_spans, dict):
@@ -658,8 +672,21 @@ def _challenge_report_matches(challenge: Any) -> bool:
         return False
     items = group_e["items"]
     case_results = group_e["case_results"]
+    artifacts = group_e.get("candidate_artifacts")
     if not items or not _challenge_json_equal(items, case_results):
         return False
+    if not isinstance(artifacts, list) or len(artifacts) != len(items):
+        return False
+    for row, artifact in zip(items, artifacts, strict=True):
+        if (
+            not isinstance(artifact, dict)
+            or set(artifact) != {"case_id", "candidate_sha256", "candidate_byte_length", "evaluator_schema"}
+            or artifact.get("evaluator_schema") != "traceveil-group-e-artifact-v1"
+            or artifact.get("case_id") != row.get("case_id")
+            or artifact.get("candidate_sha256") != row.get("candidate_sha256")
+            or artifact.get("candidate_byte_length") != row.get("candidate_byte_length")
+        ):
+            return False
     if len(roster) != challenge["case_count"] or len(items) != challenge["case_count"]:
         return False
     try:
@@ -1036,6 +1063,7 @@ def verify_v21_experiment_report(report: Mapping[str, Any], expected_preregistra
             errors.append("group_e_recompute_mismatch")
         records = ge.get("case_results")
         items = ge.get("items")
+        artifacts = ge.get("candidate_artifacts")
         expected_rows = expected_case_map.get(split, {}).get("cases", []) if isinstance(expected_case_map, Mapping) else []
         if (type(corpus.get("accessed_case_count")) is not int or corpus.get("accessed_case_count") != expected_count
                 or not isinstance(expected_rows, list) or len(expected_rows) != expected_count
@@ -1046,6 +1074,20 @@ def verify_v21_experiment_report(report: Mapping[str, Any], expected_preregistra
         else:
             if not isinstance(items, list) or not _challenge_json_equal(items, records):
                 errors.append("group_e_recompute_mismatch")
+            if not isinstance(artifacts, list) or len(artifacts) != len(records):
+                errors.append("candidate_artifact_unbound")
+            else:
+                for row, artifact in zip(records, artifacts, strict=True):
+                    if (
+                        not isinstance(artifact, Mapping)
+                        or set(artifact) != {"case_id", "candidate_sha256", "candidate_byte_length", "evaluator_schema"}
+                        or artifact.get("evaluator_schema") != "traceveil-group-e-artifact-v1"
+                        or artifact.get("case_id") != row.get("case_id")
+                        or artifact.get("candidate_sha256") != row.get("candidate_sha256")
+                        or artifact.get("candidate_byte_length") != row.get("candidate_byte_length")
+                    ):
+                        errors.append("candidate_artifact_unbound")
+                        break
             if len({row.get("case_id") for row in records if isinstance(row, Mapping)}) != len(records):
                 errors.append("group_e_recompute_mismatch")
             if len(records) == len(expected_rows):

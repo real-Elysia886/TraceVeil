@@ -12,8 +12,9 @@ import json
 import re
 from typing import Any
 
-REPORT_FORMAT_V2 = "traceveil-v2-report-v1"
-SUPPORTED_REPORT_VERSIONS: frozenset[int] = frozenset({1})
+REPORT_FORMAT_V1 = "traceveil-v2-report-v1"
+REPORT_FORMAT_V2 = "traceveil-v2-report-v2"
+SUPPORTED_REPORT_VERSIONS: frozenset[int] = frozenset({1, 2})
 LEGACY_FORMAT_V1 = "traceveil-audit-v1"
 
 ALLOWED_MODES: frozenset[str] = frozenset({"scan", "prepare", "audit"})
@@ -120,14 +121,24 @@ def validate_v2_report(document: Any) -> dict[str, Any]:
     keys = set(document)
     if REQUIRED_TOP_LEVEL_KEYS - keys:
         raise ReportContractError("missing_required_key")
-    if keys - (REQUIRED_TOP_LEVEL_KEYS | OPTIONAL_TOP_LEVEL_KEYS):
-        raise ReportContractError("unexpected_top_level_key")
 
-    if document["format"] != REPORT_FORMAT_V2:
+    report_format = document["format"]
+    if report_format not in {REPORT_FORMAT_V1, REPORT_FORMAT_V2}:
         raise ReportContractError("unsupported_format")
     version = document["version"]
-    if type(version) is not int or version not in SUPPORTED_REPORT_VERSIONS:
+    expected_version = 2 if report_format == REPORT_FORMAT_V2 else 1
+    if type(version) is not int or type(version) is bool or version != expected_version:
         raise ReportContractError("unsupported_version")
+    is_report_v2 = report_format == REPORT_FORMAT_V2
+    allowed_top_level = REQUIRED_TOP_LEVEL_KEYS | OPTIONAL_TOP_LEVEL_KEYS
+    if is_report_v2:
+        allowed_top_level = allowed_top_level | {"query_summary"}
+    if keys - allowed_top_level:
+        raise ReportContractError("unexpected_top_level_key")
+    if is_report_v2 and "query_summary" not in document:
+        raise ReportContractError("missing_required_key")
+    if not is_report_v2 and "query_summary" in document:
+        raise ReportContractError("unexpected_top_level_key")
 
     if type(document["mode"]) is not str or document["mode"] not in ALLOWED_MODES:
         raise ReportContractError("invalid_mode")
@@ -233,6 +244,31 @@ def validate_v2_report(document: Any) -> dict[str, Any]:
                     raise ReportContractError("unsafe_extension_value")
             elif type(ev) not in (int, bool):
                 raise ReportContractError("invalid_extension_value")
+
+    if is_report_v2:
+        summary = document.get("query_summary")
+        if type(summary) is not dict:
+            raise ReportContractError("invalid_query_summary")
+        kind = summary.get("kind")
+        allowed_counts = {"matched_count", "missing_match_count", "extra_match_count"}
+        if kind == "default":
+            if set(summary) != {"kind"}:
+                raise ReportContractError("invalid_query_summary")
+        elif kind == "http_status":
+            if set(summary) not in ({"kind", "status"}, {"kind", "status", *allowed_counts}):
+                raise ReportContractError("invalid_query_summary")
+            if type(summary.get("status")) is not int or type(summary.get("status")) is bool or not 100 <= summary["status"] <= 599:
+                raise ReportContractError("invalid_query_summary")
+        elif kind == "missing_module":
+            if set(summary) not in ({"kind", "allowed_module_count"}, {"kind", "allowed_module_count", *allowed_counts}):
+                raise ReportContractError("invalid_query_summary")
+            if type(summary.get("allowed_module_count")) is not int or type(summary.get("allowed_module_count")) is bool or summary["allowed_module_count"] < 0:
+                raise ReportContractError("invalid_query_summary")
+        else:
+            raise ReportContractError("invalid_query_summary")
+        for key in allowed_counts & set(summary):
+            if type(summary[key]) is not int or type(summary[key]) is bool or summary[key] < 0:
+                raise ReportContractError("invalid_query_summary")
 
     return document
 

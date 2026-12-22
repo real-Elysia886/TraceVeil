@@ -163,11 +163,14 @@ _KV_VAL_RE = re.compile(
     re.IGNORECASE,
 )
 _KV_ROOT_RE = re.compile(r"(?i)(?:auth|pass|pwd|cookie|session|token|key|secret|jwt)")
-# Standalone Bearer / Basic auth scheme outside an explicit key.
+# Standalone auth schemes outside an explicit key.  Token/Digest use a
+# conservative value predicate so ordinary prose such as ``token bucket`` does
+# not become a credential finding.
 _AUTH_SCHEME_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"(?i)(?<![A-Za-z0-9_])(?P<scheme>Bearer|Basic|Token|Digest)\s+"
+    r"(?P<value>[A-Za-z0-9._~+/=-]{4,})(?![A-Za-z0-9._~+/=-])"
 )
-_AUTH_HINT_RE = re.compile(r"(?i)bearer|basic")
+_AUTH_HINT_RE = re.compile(r"(?i)bearer|basic|token|digest")
 
 # Every detector branch below has one of these literal triggers on the ASCII
 # fast path. Unicode text deliberately bypasses this guard because the generic
@@ -187,6 +190,7 @@ _ASCII_SECRET_HINTS = (
     "jwt",
     "bearer",
     "basic",
+    "digest",
     "eyj",
     "ghp_",
     "gho_",
@@ -208,6 +212,25 @@ _STRUCTURED_TOKEN_RE = re.compile(
     r")"
     r"(?![A-Za-z0-9_.-])"
 )
+
+
+def _is_standalone_auth_scheme_match(match: re.Match[str]) -> bool:
+    scheme = match.group("scheme").casefold()
+    value = match.group("value")
+    if scheme in {"bearer", "basic"}:
+        return len(value) >= 4
+    if len(value) < 8:
+        return False
+    if (
+        value.startswith(("eyJ", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AKIA", "sk-"))
+    ):
+        return False
+    # Generic Token/Digest prose is commonly lowercase words.  Require a
+    # credential-like shape, while allowing long lowercase opaque values.
+    return (
+        len(value) >= 12
+        or any(char.isupper() or char.isdigit() or char in "._~+/=-" for char in value)
+    )
 
 
 def _normalize_key(raw_key: str) -> str:
@@ -410,6 +433,8 @@ def detect_high_risk_in_text(
     # 4. Standalone Bearer / Basic auth tokens outside already covered spans.
     auth_matches = _AUTH_SCHEME_RE.finditer(text) if _AUTH_HINT_RE.search(text) else ()
     for match in auth_matches:
+        if not _is_standalone_auth_scheme_match(match):
+            continue
         s, e = match.span()
         if _is_enclosed(s, e, covered):
             continue
@@ -484,8 +509,48 @@ def detect_high_risk_in_record(
     Also catches unclosed PEM markers hidden inside JSON string values and
     ensures every restricted key with a non-placeholder value is flagged.
     """
+    # Flat diagnostic JSONL rows with no secret trigger can go directly through
+    # the structured-key pass.  This avoids recompiling/scanning the full line
+    # for every ordinary app row while retaining the text path for PEM, URI,
+    # standalone scheme, and other free-text shapes.
+    normalized_keys = {
+        _normalize_key(key)
+        for key in record_obj
+        if type(key) is str
+    }
+    structured_secret_keys = {
+        "request_id", "req", "status", "event", "line", "file",
+        *ALL_HIGH_RISK_KEYS,
+    }
+    structured_only = (
+        isinstance(record_obj, Mapping)
+        and all(type(value) not in (dict, list, tuple) for value in record_obj.values())
+        and normalized_keys.issubset(structured_secret_keys)
+    )
+    value_scan_required = False
+    for key, value in record_obj.items():
+        if type(key) is not str or type(value) is not str:
+            continue
+        if _normalize_key(key) in ALL_HIGH_RISK_KEYS:
+            # The structured-key pass below scans the complete encoded value.
+            continue
+        lowered_value = value.casefold() if value.isascii() else value
+        if (
+            not value.isascii()
+            or "\\" in value
+            or any(marker in lowered_value for marker in _ASCII_SECRET_HINTS)
+        ):
+            value_scan_required = True
+            break
+    requires_text_scan = (
+        not structured_only
+        or "\\" in raw_line
+        or value_scan_required
+    )
     base_findings = list(
         detect_high_risk_in_text(raw_line, source=source, record=record, base_line=line)
+        if requires_text_scan
+        else ()
     )
     covered_spans = [
         (f.location.span.start, f.location.span.end)

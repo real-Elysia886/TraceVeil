@@ -179,6 +179,29 @@ class V20205DetectSecretsTests(unittest.TestCase):
         self.assertEqual(len(src_findings), 1)
         self.assertEqual(src_findings[0].category, FindingCategory.AUTH_HEADER)
 
+    def test_standalone_auth_schemes_cover_short_bearer_and_generic_token_shapes(self):
+        for text in ("Bearer abcd", "Basic abcd", "Token ABCDEFGH", "Digest ABCDEFGH"):
+            with self.subTest(text=text):
+                findings = detect_high_risk_in_text(text)
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0].category, FindingCategory.AUTH_HEADER)
+                self.assertEqual(findings[0].suggested_action, PolicyAction.REMOVE)
+                span = findings[0].location.span
+                self.assertIsNotNone(span)
+                self.assertEqual(text[span.start : span.end], text)
+        self.assertEqual(detect_high_risk_in_text("the token bucket rate limiter"), ())
+
+    def test_standalone_auth_schemes_inside_known_json_fields_are_not_skipped(self):
+        cases = (
+            ('{"request_id":"Bearer abcd"}', "request_id"),
+            ('{"status":504,"event":"Token ABCDEFGH"}', "event"),
+        )
+        for raw, key in cases:
+            with self.subTest(key=key):
+                findings = detect_high_risk_in_record(json.loads(raw), raw)
+                self.assertTrue(findings)
+                self.assertEqual(findings[0].category, FindingCategory.AUTH_HEADER)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -121,22 +121,30 @@ def _extract_orig_row(
     config: RequestJSONLConfig,
 ) -> _CanonicalRequestRow:
     raw_fields = rec.raw_fields
+    resolved_fields = getattr(rec, "resolved_fields", {})
     req_val: str | int | None = None
     has_invalid_req = False
-    for rkey in config.request_fields:
-        if rkey in raw_fields:
-            candidate_val = raw_fields[rkey]
-            if _is_valid_request_id(candidate_val):
-                req_val = candidate_val
-            else:
-                has_invalid_req = True
-            break
+    resolved_value = resolved_fields.get("request") if isinstance(resolved_fields, Mapping) else None
+    if resolved_value is not None:
+        if _is_valid_request_id(resolved_value):
+            req_val = resolved_value
+        else:
+            has_invalid_req = True
+    else:
+        for rkey in config.request_fields:
+            if rkey in raw_fields:
+                candidate_val = raw_fields[rkey]
+                if _is_valid_request_id(candidate_val):
+                    req_val = candidate_val
+                else:
+                    has_invalid_req = True
+                break
 
-    status_raw = raw_fields.get(config.status_field)
+    status_raw = resolved_fields.get("status", raw_fields.get(config.status_field)) if isinstance(resolved_fields, Mapping) else raw_fields.get(config.status_field)
     status = status_raw if type(status_raw) is int else None
-    event_raw = raw_fields.get(config.event_field)
+    event_raw = resolved_fields.get("event", raw_fields.get(config.event_field)) if isinstance(resolved_fields, Mapping) else raw_fields.get(config.event_field)
     event = event_raw if type(event_raw) is str and event_raw != "" else None
-    line_raw = raw_fields.get(config.line_field)
+    line_raw = resolved_fields.get("line", raw_fields.get(config.line_field)) if isinstance(resolved_fields, Mapping) else raw_fields.get(config.line_field)
     diag_line = line_raw if type(line_raw) is int and line_raw >= 1 else None
 
     return _CanonicalRequestRow(

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import json
 import re
 from typing import Any, Collection, Mapping, Sequence
 
@@ -48,6 +49,7 @@ from .contracts import (
     SectionResult,
     SectionStatus,
     Source,
+    validate_source_batch,
 )
 from .detect_entities import detect_entities_in_text
 from .detect_secrets import ALL_HIGH_RISK_KEYS, detect_high_risk_in_text
@@ -99,6 +101,98 @@ _AUDIT_TERMINAL_LINE_RE = re.compile(r"line=([1-9]\d*)\Z")
 
 def _norm_key(key: str) -> str:
     return key.strip().lower().replace("-", "_")
+
+
+_ORACLE_MISSING = object()
+_ORACLE_AMBIGUOUS = object()
+
+
+def _oracle_pairs(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError("duplicate_json_key")
+        result[key] = value
+    return result
+
+
+def _oracle_nonfinite(_token):
+    raise ValueError("nonfinite_json_number")
+
+
+def _oracle_resolve(document: Mapping[str, Any], path: str) -> Any:
+    if "." not in path:
+        return document[path] if path in document else _ORACLE_MISSING
+    literal = path in document
+    current: Any = document
+    for part in path.split("."):
+        if type(current) is not dict or part not in current:
+            current = _ORACLE_MISSING
+            break
+        current = current[part]
+    if literal and current is not _ORACLE_MISSING:
+        return _ORACLE_AMBIGUOUS
+    if literal:
+        return document[path]
+    return current
+
+
+def _oracle_row_bindings(document: Mapping[str, Any], config: RequestJSONLConfig) -> tuple[Any, ...]:
+    resolved_requests = [_oracle_resolve(document, path) for path in config.request_fields]
+    request_matches = [value for value in resolved_requests if value is not _ORACLE_MISSING]
+    request = (
+        request_matches[0]
+        if len(request_matches) == 1
+        and _ORACLE_AMBIGUOUS not in request_matches
+        and type(request_matches[0]) in (str, int)
+        and request_matches[0] != ""
+        else _ORACLE_MISSING
+    )
+    status_raw = _oracle_resolve(document, config.status_field)
+    status = status_raw if type(status_raw) is int and status_raw >= 1 else _ORACLE_MISSING
+    event_raw = _oracle_resolve(document, config.event_field)
+    event = event_raw if type(event_raw) is str and event_raw else _ORACLE_MISSING
+    line_raw = _oracle_resolve(document, config.line_field)
+    line = line_raw if type(line_raw) is int and line_raw >= 1 else _ORACLE_MISSING
+    return request, status, event, line
+
+
+def _independent_request_binding_oracle(source: Source, config: RequestJSONLConfig) -> tuple[Any, ...]:
+    """Read only request bindings for validating an optional adapter cache.
+
+    This deliberately uses a tiny stdlib JSON/dotted-path reader instead of the
+    adapter implementation.  It catches a cache object that has lost a nested
+    request alias before the cached result reaches request/privacy verification.
+    """
+    bindings: list[Any] = []
+    for physical_line in source.raw_text.splitlines(keepends=True):
+        line = physical_line.rstrip("\r\n")
+        try:
+            document = json.loads(
+                line,
+                object_pairs_hook=_oracle_pairs,
+                parse_constant=_oracle_nonfinite,
+            )
+        except (TypeError, ValueError, RecursionError):
+            bindings.append(("invalid",))
+            continue
+        if type(document) is not dict:
+            bindings.append(("invalid",))
+            continue
+        bindings.append(_oracle_row_bindings(document, config))
+    return tuple(bindings)
+
+
+def _cached_request_bindings(adapted: AdapterResult) -> tuple[Any, ...]:
+    return tuple(
+        (
+            rec.resolved_fields.get("request", _ORACLE_MISSING),
+            rec.resolved_fields.get("status", _ORACLE_MISSING),
+            rec.resolved_fields.get("event", _ORACLE_MISSING),
+            rec.resolved_fields.get("line", _ORACLE_MISSING),
+        )
+        for rec in adapted.records
+    )
 
 
 def _combine_statuses(statuses: Sequence[SectionStatus]) -> SectionStatus:
@@ -412,6 +506,7 @@ def _inspect_sources_independently(
     allowed_basenames: Collection[str],
     manual_annotations: Sequence[ManualAnnotation],
     _adapted_request_sources: Mapping[int, Any] | None = None,
+    _validate_adapter_cache: bool = True,
 ) -> _SourceInspection:
     expected_positions: set[tuple[int, int]] = set()
     parsed_records = 0
@@ -430,6 +525,10 @@ def _inspect_sources_independently(
 
     req_field_set = set(config.request_fields)
     diag_field_set = {config.status_field, config.event_field, config.line_field}
+    configured_roots = {
+        field_name.split(".", 1)[0]
+        for field_name in (*config.request_fields, *diag_field_set)
+    }
 
     for src in sources:
         if src.declared_kind is InputKind.REQUEST_JSONL:
@@ -439,18 +538,26 @@ def _inspect_sources_independently(
                 if isinstance(_adapted_request_sources, Mapping)
                 else None
             )
-            adapted = (
-                cached[1]
-                if (
-                    type(cached) is tuple
-                        and len(cached) == 3
-                    and cached[0] is src
-                        and cached[2] == config
-                        and isinstance(cached[1], AdapterResult)
-                        and cached[1].source_id == src.source_id
-                )
-                else adapt_jsonl_source(src, config=config)
+            cached_valid = (
+                type(cached) is tuple
+                and len(cached) == 3
+                and cached[0] is src
+                and cached[2] == config
+                and isinstance(cached[1], AdapterResult)
+                and cached[1].source_id == src.source_id
             )
+            if cached_valid and not _validate_adapter_cache:
+                adapted = cached[1]
+            elif cached_valid:
+                cached_adapter = cached[1]
+                oracle = _independent_request_binding_oracle(src, config)
+                adapted = (
+                    cached_adapter
+                    if _cached_request_bindings(cached_adapter) == oracle
+                    else adapt_jsonl_source(src, config=config)
+                )
+            else:
+                adapted = adapt_jsonl_source(src, config=config)
             request_adapted[src.source_id] = adapted
             if adapted.status is SectionStatus.ERROR:
                 has_source_error = True
@@ -463,7 +570,7 @@ def _inspect_sources_independently(
                 expected_positions.add((loc.source, loc.record))
                 parsed_records += 1
                 for key, val in rec.raw_fields.items():
-                    if key in req_field_set or key in diag_field_set:
+                    if key in req_field_set or key in diag_field_set or key in configured_roots:
                         continue
                     nk = _norm_key(key)
                     if nk in ALL_HIGH_RISK_KEYS or nk in _KNOWN_JSONL_ENTITY_KEYS:
@@ -761,6 +868,7 @@ def _audit_candidate_with_cache(
     evidence_source: str = "unverified_local_input",
     max_correlation_pairs: int = 50000,
     _adapted_request_sources: Mapping[int, Any] | None = None,
+    _validate_adapter_cache: bool = True,
 ) -> AuditOutcome:
     """Independently verify final candidate bytes against original sources and policy.
 
@@ -808,6 +916,7 @@ def _audit_candidate_with_cache(
         allowed_basenames=allowed_basenames,
         manual_annotations=manual_annotations,
         _adapted_request_sources=_adapted_request_sources,
+        _validate_adapter_cache=_validate_adapter_cache,
     )
 
     parsed_cand = parse_external_candidate(
@@ -1027,6 +1136,7 @@ def audit_candidate(
     max_correlation_pairs: int = 50000,
 ) -> AuditOutcome:
     """Independently audit candidate bytes on the public uncached parser path."""
+    validate_source_batch(sources, question=question)
     return _audit_candidate_with_cache(
         sources,
         candidate_bytes,
@@ -1145,8 +1255,7 @@ def prepare_candidate(
     from .project import project_sources
     from .render import render_projection
 
-    if not isinstance(sources, (list, tuple)) or any(not isinstance(s, Source) for s in sources):
-        raise ContractError("invalid_sources")
+    validate_source_batch(sources, question=question)
     if query is not None and not isinstance(query, LocalDiagnosticQuery):
         raise ContractError("invalid_query")
 
@@ -1379,11 +1488,12 @@ class PrepareSession:
         self._last_report = None
 
     def set_sources(self, sources: Sequence[Source], *, synthetic_demo: bool = False) -> None:
-        self._sources = tuple(sources)
+        self._sources = validate_source_batch(sources, question=self._question)
         self._synthetic_demo = bool(synthetic_demo)
         self._invalidate_input()
 
     def set_question(self, question: str) -> None:
+        validate_source_batch(self._sources, question=question)
         self._question = question
         self._invalidate_input()
 

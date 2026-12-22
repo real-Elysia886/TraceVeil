@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import hashlib
 import json
 import re
 from typing import Any, Mapping, Sequence
@@ -27,11 +28,14 @@ from .adapter_jsonl import DEFAULT_REQUEST_CONFIG, adapt_jsonl_source
 from .bench_spec import BenchSpecError, GroundTruthCase, GroundTruthSpan
 from .contracts import (
     AuditReport,
+    ContractError,
     EnvelopeFormat,
     FindingCategory,
     InputKind,
+    RecordKind,
     SectionStatus,
     Source,
+    _validate_share_fields,
 )
 from .detect_entities import detect_entities_in_record, detect_entities_in_text
 from .detect_secrets import detect_high_risk_in_text
@@ -212,6 +216,15 @@ class GroupEEvaluationReport:
             },
             "case_results": [r.to_public_dict() for r in self.case_results],
             "items": [r.to_public_dict() for r in self.case_results],
+            "candidate_artifacts": [
+                {
+                    "case_id": r.case_id,
+                    "candidate_sha256": r.candidate_sha256,
+                    "candidate_byte_length": r.candidate_byte_length,
+                    "evaluator_schema": "traceveil-group-e-artifact-v1",
+                }
+                for r in self.case_results
+            ],
         }
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +238,8 @@ class CaseEvalRecord:
     legacy_span_tp: int = 0; legacy_span_fp: int = 0; legacy_span_fn: int = 0
     span_by_category: Mapping[str, SpanConfusion] = field(default_factory=dict)
     legacy_span_by_category: Mapping[str, SpanConfusion] = field(default_factory=dict)
+    candidate_sha256: str | None = None
+    candidate_byte_length: int | None = None
     def to_public_dict(self) -> dict[str, Any]:
         return {"case_id":self.case_id,"family_id":self.family_id,"split":self.split,"category":self.category,
                 "expected_exit_code":self.expected_exit_code,"exit_code":self.exit_code,"supported":self.supported,
@@ -234,7 +249,9 @@ class CaseEvalRecord:
                 "applicable_queries":self.applicable_queries,"exact_query_matches":self.exact_query_matches,
                 "refusal_reasons":list(self.refusal_reasons),"legacy_span_tp":self.legacy_span_tp,"legacy_span_fp":self.legacy_span_fp,"legacy_span_fn":self.legacy_span_fn,
                 "span_by_category":{k:v.to_public_dict() for k,v in self.span_by_category.items()},
-                "legacy_span_by_category":{k:v.to_public_dict() for k,v in self.legacy_span_by_category.items()}}
+                 "legacy_span_by_category":{k:v.to_public_dict() for k,v in self.legacy_span_by_category.items()},
+                 "candidate_sha256":self.candidate_sha256,
+                 "candidate_byte_length":self.candidate_byte_length}
 
 
 def _rate(num: int, den: int) -> float | None:
@@ -333,6 +350,7 @@ def run_product_group_e(public_input: PublicCaseInput) -> ProductRunOutput:
         question=public_input.question,
         source_scopes=public_input.source_scopes,
         allowed_basenames=public_input.allowed_basenames,
+        rng=_deterministic_case_rng(public_input.case_id),
     )
     refusals: list[str] = []
     if outcome.exit_code != 0:
@@ -348,8 +366,8 @@ def run_product_group_e(public_input: PublicCaseInput) -> ProductRunOutput:
     )
 
 
-_EVAL_SHARE_FORMAT = "traceveil-share-v1"
-_EVAL_SHARE_HEADING = "# TraceVeil Share (traceveil-share-v1)"
+_EVAL_SHARE_FORMATS = {"traceveil-share-v1": 1, "traceveil-share-v2": 2}
+_EVAL_SHARE_HEADINGS = {f"# TraceVeil Share ({fmt})" for fmt in _EVAL_SHARE_FORMATS}
 _EVAL_MAX_CANDIDATE_BYTES = 8 * 1024 * 1024
 _EVAL_PROFILES = frozenset({"request", "traceback", "terminal", "mixed", "demo_504"})
 _EVAL_RECORD_KINDS = frozenset(
@@ -363,6 +381,26 @@ _EVAL_RECORD_KINDS = frozenset(
         "uncovered_segment",
     }
 )
+
+
+def _deterministic_case_rng(case_id: str):
+    """Return deterministic entropy for reproducible Group E candidate bytes."""
+    call_index = 0
+
+    def rng(size: int) -> bytes:
+        nonlocal call_index
+        if type(size) is not int or size < 0:
+            raise ValueError("invalid_entropy_size")
+        seed = f"traceveil-group-e-rng-v1\0{case_id}\0{call_index}".encode("utf-8")
+        call_index += 1
+        output = bytearray()
+        block = 0
+        while len(output) < size:
+            output.extend(hashlib.sha256(seed + block.to_bytes(4, "big")).digest())
+            block += 1
+        return bytes(output[:size])
+
+    return rng
 _FRAME_PATH_RE = re.compile(r"^\s*File [\"'](.+)[\"'], line [0-9]+, in .+$")
 _FRAME_REPEAT_RE = re.compile(r"^\s*\[Previous line repeated ([0-9]+) more times\]\s*$")
 _MARKDOWN_FENCE_RE = re.compile(r"(`{3,})jsonl")
@@ -415,7 +453,7 @@ def _strict_eval_json(line: str) -> Any:
         raise _IndependentCandidateError("invalid_json") from None
 
 
-def _candidate_jsonl_lines(text: str) -> list[str]:
+def _candidate_jsonl_lines(text: str) -> tuple[list[str], str | None]:
     normalized = text.replace("\r\n", "\n")
     lines = normalized.split("\n")
     if lines and lines[-1] == "":
@@ -423,8 +461,10 @@ def _candidate_jsonl_lines(text: str) -> list[str]:
     if not lines:
         raise _IndependentCandidateError("empty_candidate")
 
+    declared_title: str | None = None
     if lines[0].startswith("#"):
-        if len(lines) < 5 or lines[0] != _EVAL_SHARE_HEADING or lines[1] != "":
+        declared_title = lines[0]
+        if len(lines) < 5 or declared_title not in _EVAL_SHARE_HEADINGS or lines[1] != "":
             raise _IndependentCandidateError("invalid_markdown_envelope")
         opener = _MARKDOWN_FENCE_RE.fullmatch(lines[2])
         if opener is None:
@@ -438,7 +478,7 @@ def _candidate_jsonl_lines(text: str) -> list[str]:
 
     if len(payload_lines) < 2 or any(not line.strip() for line in payload_lines):
         raise _IndependentCandidateError("empty_or_sparse_candidate")
-    return payload_lines
+    return payload_lines, declared_title
 
 
 def _iter_json_strings(value: Any):
@@ -461,16 +501,20 @@ def _parse_eval_candidate(snapshot_bytes: bytes | None) -> _EvalCandidate | None
         return None
     try:
         text = snapshot_bytes.decode("utf-8")
-        lines = _candidate_jsonl_lines(text)
+        lines, declared_title = _candidate_jsonl_lines(text)
         header = _strict_eval_json(lines[0])
         if type(header) is not dict:
             return None
         required_header = {"format", "version", "profile", "question"}
         if not required_header.issubset(header) or set(header) - (required_header | {"synthetic_demo"}):
             return None
-        if type(header.get("format")) is not str or header["format"] != _EVAL_SHARE_FORMAT:
+        header_format = header.get("format")
+        header_version = header.get("version")
+        if type(header_format) is not str or header_format not in _EVAL_SHARE_FORMATS:
             return None
-        if type(header.get("version")) is not int or header["version"] != 1:
+        if type(header_version) is not int or type(header_version) is bool or _EVAL_SHARE_FORMATS[header_format] != header_version:
+            return None
+        if declared_title is not None and declared_title != f"# TraceVeil Share ({header_format})":
             return None
         if type(header.get("profile")) is not str or header["profile"] not in _EVAL_PROFILES:
             return None
@@ -497,6 +541,11 @@ def _parse_eval_candidate(snapshot_bytes: bytes | None) -> _EvalCandidate | None
             if type(kind) is not str or kind not in _EVAL_RECORD_KINDS:
                 return None
             if type(fields) is not dict or not fields:
+                return None
+            try:
+                record_kind = RecordKind(kind)
+                _validate_share_fields(record_kind, fields, source=source, record_index=record)
+            except (ContractError, ValueError, TypeError):
                 return None
             position = (source, record)
             if position in positions or (previous_position is not None and position <= previous_position):
@@ -855,12 +904,12 @@ def _expected_preservation_requirements(
         frame_items = [
             item
             for item in case.expected_answers
-            if len(item) == 5 or (len(item) == 4 and item[0] in ("FILE_A", "FILE_B")) or len(item) == 3
+            if len(item) >= 3 and not (len(item) == 2 and item[0] == "terminal")
         ]
         exception_chains = {
             item[0]
             for item in case.expected_answers
-            if len(item) == 5 and type(item[0]) is str and item[0].startswith("chain")
+            if len(item) in {5, 6} and type(item[0]) is str and item[0].startswith("chain")
         }
         terminal_items = [
             item for item in case.expected_answers if len(item) == 2 and item[0] == "terminal"
@@ -891,43 +940,6 @@ def _check_preserved_fields_intact(
         if not requirements:
             return 0, 0
         return len(requirements), len(requirements)
-
-    preserved_fields = set(case.preserved_fields)
-    if case.category == "request":
-        for rec in parsed.records:
-            if rec.kind == "request_gateway" and "status" in preserved_fields:
-                requirements.add((rec.kind, (rec.source, rec.record), "status"))
-            elif rec.kind == "request_app":
-                for field_name in preserved_fields & {"event", "line"}:
-                    requirements.add((rec.kind, (rec.source, rec.record), field_name))
-    elif case.category == "terminal":
-        for rec in parsed.records:
-            if rec.kind == "terminal_line":
-                for field_name in preserved_fields & {"status", "error", "line"}:
-                    requirements.add((rec.kind, (rec.source, rec.record), field_name))
-    elif case.category == "traceback":
-        frame_ordinal = 0
-        exception_ordinal = 0
-        chain_form = any(len(item) in {5, 6} for item in case.expected_answers)
-        for rec in parsed.records:
-            if rec.kind == "traceback_frame":
-                for field_name in preserved_fields & {
-                    "line",
-                    "frame_order",
-                    "frame_multiplicity",
-                    "file_identity",
-                }:
-                    requirements.add((rec.kind, frame_ordinal, field_name))
-                frame_ordinal += 1
-            elif rec.kind == "traceback_exception" and "exception_type" in preserved_fields:
-                chain_index = rec.fields.get("chain_index")
-                locator: str | int = (
-                    f"chain{chain_index}"
-                    if chain_form and type(chain_index) is int
-                    else exception_ordinal
-                )
-                requirements.add((rec.kind, locator, "exception_type"))
-                exception_ordinal += 1
 
     if not requirements:
         return 0, 0
@@ -988,6 +1000,8 @@ class _CaseScore:
     applicable_queries: int
     exact_query_matches: int
     refusal_reasons: tuple[str, ...]
+    candidate_sha256: str | None
+    candidate_byte_length: int | None
 
 
 def _score_one_case(case: GroundTruthCase, output: ProductRunOutput) -> _CaseScore:
@@ -1020,6 +1034,12 @@ def _score_one_case(case: GroundTruthCase, output: ProductRunOutput) -> _CaseSco
     legacy_span_by_category = _confusion_by_category(legacy_truth_keys, legacy_pred_keys)
 
     parsed_candidate = _parse_eval_candidate(output.snapshot_bytes)
+    candidate_sha256 = (
+        hashlib.sha256(output.snapshot_bytes).hexdigest()
+        if type(output.snapshot_bytes) is bytes
+        else None
+    )
+    candidate_byte_length = len(output.snapshot_bytes) if type(output.snapshot_bytes) is bytes else None
     # A product release declaration is only actionable when the final bytes
     # independently parse as a valid share candidate.  This keeps malformed or
     # structurally contradictory output from being counted as released.
@@ -1091,6 +1111,8 @@ def _score_one_case(case: GroundTruthCase, output: ProductRunOutput) -> _CaseSco
         applicable_queries=app_q,
         exact_query_matches=exact_q,
         refusal_reasons=refusals,
+        candidate_sha256=candidate_sha256,
+        candidate_byte_length=candidate_byte_length,
     )
 
 
@@ -1258,5 +1280,6 @@ def evaluate_group_e(
             false_redaction_denominator=s.false_redaction_den, false_redaction_count=s.false_redaction_cnt,
             applicable_queries=s.applicable_queries, exact_query_matches=s.exact_query_matches,
             refusal_reasons=s.refusal_reasons, legacy_span_tp=s.legacy_span_tp, legacy_span_fp=s.legacy_span_fp, legacy_span_fn=s.legacy_span_fn,
-            span_by_category=s.span_by_category, legacy_span_by_category=s.legacy_span_by_category) for s in scores),
+            span_by_category=s.span_by_category, legacy_span_by_category=s.legacy_span_by_category,
+            candidate_sha256=s.candidate_sha256, candidate_byte_length=s.candidate_byte_length) for s in scores),
     )

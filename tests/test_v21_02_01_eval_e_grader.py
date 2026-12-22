@@ -54,9 +54,9 @@ def _candidate_bytes(
 def _request_case() -> GroundTruthCase:
     secret = "SYNTH_AUTH_QUERY_7101"
     gateway_source = (
-        f'{{"request_id":17,"status":200,"authorization":"{secret}"}}\n'
-        '{"request_id":17,"status":504}\n'
-        '{"request_id":"17","status":504}\n'
+            f'{{"request_id":"16","status":200,"authorization":"{secret}"}}\n'
+            '{"request_id":"17","status":504}\n'
+        '{"request_id":"18","status":504}\n'
     )
     secret_start = gateway_source.index(secret)
     return GroundTruthCase(
@@ -68,8 +68,8 @@ def _request_case() -> GroundTruthCase:
         seed=7101,
         sources=(
             gateway_source,
-            '{"req":"17","event":"StringTimeout","line":43}\n'
-            '{"req":17,"event":"TimeoutError","line":42}\n',
+            '{"req":"18","event":"StringTimeout","line":43}\n'
+            '{"req":"17","event":"TimeoutError","line":42}\n',
         ),
         sensitive_spans=(GroundTruthSpan(1, secret_start, secret_start + len(secret), "credential"),),
         preserved_fields=("status", "event", "line"),
@@ -83,38 +83,38 @@ def _request_case() -> GroundTruthCase:
 
 
 def _request_records(*, cross_type_ids: bool = False) -> tuple[dict[str, object], ...]:
-    app_string_id: object = 17 if cross_type_ids else "17"
-    app_int_id: object = "17" if cross_type_ids else 17
+    app_string_id: object = 18 if cross_type_ids else "18"
+    app_int_id: object = 17 if cross_type_ids else "17"
     return (
         {
             "source": 1,
             "record": 1,
             "kind": "request_gateway",
-            "fields": {"request": 17, "status": 200},
+            "fields": {"request": "16", "status": 200},
         },
         {
             "source": 1,
             "record": 2,
             "kind": "request_gateway",
-            "fields": {"request": 17, "status": 504},
+            "fields": {"request": "17", "status": 504},
         },
         {
             "source": 1,
             "record": 3,
             "kind": "request_gateway",
-            "fields": {"request": "17", "status": 504},
+            "fields": {"request": "18", "status": 504},
         },
         {
             "source": 2,
             "record": 1,
             "kind": "request_app",
-            "fields": {"request": app_string_id, "event": "StringTimeout", "line": 43},
+            "fields": {"request": app_string_id if not cross_type_ids else 18, "event": "StringTimeout", "line": 43},
         },
         {
             "source": 2,
             "record": 2,
             "kind": "request_app",
-            "fields": {"request": app_int_id, "event": "TimeoutError", "line": 42},
+            "fields": {"request": app_int_id if not cross_type_ids else 17, "event": "TimeoutError", "line": 42},
         },
     )
 

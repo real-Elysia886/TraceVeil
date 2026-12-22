@@ -38,6 +38,7 @@ from .contracts import (
     ShareHeader,
     ShareRecord,
     Source,
+    validate_source_batch,
     serialize_candidate,
 )
 from .service import audit_candidate
@@ -410,6 +411,35 @@ def _input_digests(sources: Sequence[Source]) -> tuple[str, ...]:
     if sum(len(source.raw_bytes) for source in sources) > MAX_TOTAL_INPUT_BYTES:
         raise ThirdPartyAdapterError("comparison_file_too_large")
     return tuple(_digest(source.raw_bytes) for source in sources)
+
+
+def _normalize_comparison_sources(sources: Sequence[Source]) -> tuple[Source, ...]:
+    """Rebuild derived line counts for the comparison-only input boundary.
+
+    Third-party comparison accepts caller-constructed ``Source`` objects and
+    historically treated ``line_count`` as derived metadata.  Keep the strict
+    public prepare/audit boundary intact while deriving this one field from the
+    already-bound raw bytes before the comparison path invokes it.  Byte/text
+    coherence, positions, size, and line-length limits still go through the
+    shared validator below.
+    """
+    if type(sources) not in (tuple, list):
+        raise ThirdPartyAdapterError("invalid_comparison_sources")
+    normalized: list[Source] = []
+    for index, source in enumerate(sources, 1):
+        if not isinstance(source, Source) or source.source_id != index:
+            raise ThirdPartyAdapterError("invalid_comparison_sources")
+        try:
+            if source.raw_text.encode("utf-8") != source.raw_bytes:
+                raise ThirdPartyAdapterError("comparison_input_mismatch")
+            line_count = len(source.raw_bytes.splitlines(keepends=True))
+            normalized.append(replace(source, line_count=line_count))
+        except UnicodeError:
+            raise ThirdPartyAdapterError("comparison_input_mismatch") from None
+    try:
+        return validate_source_batch(tuple(normalized))
+    except ContractError as exc:
+        raise ThirdPartyAdapterError(str(exc)) from None
 
 
 def _query_for_sources(sources: Sequence[Source], query: LocalDiagnosticQuery | None) -> LocalDiagnosticQuery:
@@ -984,7 +1014,7 @@ def compare_baselines_and_third_party(
     else:
         if type(sources) not in (tuple, list):
             raise ThirdPartyAdapterError("invalid_comparison_sources")
-        selected_sources = tuple(sources)
+        selected_sources = _normalize_comparison_sources(tuple(sources))
         if split == "frozen":
             raise ThirdPartyAdapterError("frozen_split_forbidden")
         if split not in {"dev", "validation"}:
