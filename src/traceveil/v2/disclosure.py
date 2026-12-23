@@ -55,6 +55,16 @@ class DisclosurePlan:
         return len(self.answers)
 
     @property
+    def exit_code(self) -> int:
+        return {
+            SectionStatus.PASS: 0,
+            SectionStatus.FAIL: 1,
+            SectionStatus.ERROR: 2,
+            SectionStatus.REVIEW: 3,
+            SectionStatus.NA: 3,
+        }.get(self.status, 3)
+
+    @property
     def field_map(self) -> Mapping[Position, frozenset[str]]:
         return {position: frozenset(fields) for position, fields in self.fields_by_position}
 
@@ -375,6 +385,7 @@ def audit_request_disclosure(
     synthetic_demo: bool = False,
     max_correlation_pairs: int = 50_000,
     allowed_basenames: Collection[str] = (),
+    expected_header: Mapping[str, Any] | None = None,
 ) -> DisclosureAuditResult:
     """Independently audit a witness candidate against freshly computed truth."""
     plan, adapters = _original_evidence(sources, config, target_status, source_scopes, max_correlation_pairs)
@@ -393,11 +404,15 @@ def audit_request_disclosure(
     if parsed.status is SectionStatus.ERROR:
         return _audit_result(SectionStatus.ERROR, plan, issues, parsed.byte_length, positions=positions)
     try:
-        expected_header = ShareHeader(question=question, synthetic_demo=synthetic_demo).to_dict()
+        expected = (
+            dict(expected_header)
+            if expected_header is not None
+            else ShareHeader(question=question, synthetic_demo=synthetic_demo).to_dict()
+        )
     except ContractError as error:
         issues.append(_issue(error.code, severity="error"))
         return _audit_result(SectionStatus.ERROR, plan, issues, parsed.byte_length, positions=positions)
-    if parsed.header != expected_header:
+    if parsed.header != expected:
         issues.append(_issue("witness_header_mismatch", severity="fail"))
     if parsed.extra_prose_lines:
         issues.append(_issue("witness_extra_content", severity="fail"))

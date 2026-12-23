@@ -15,6 +15,7 @@ from .v2.contracts import (
     InputKind,
     LocalDiagnosticQuery,
     QueryKind,
+    SectionStatus,
     Source,
 )
 from .v2.ingest import file_input, read_sources, stdin_input
@@ -251,6 +252,63 @@ def _audit(args: argparse.Namespace) -> int:
     return _print_report(outcome.report)
 
 
+def _disclose(args: argparse.Namespace) -> int:
+    """Create a minimum-disclosure witness and audit its exact bytes locally."""
+    from .v2.disclosure import (
+        audit_request_disclosure,
+        plan_request_disclosure,
+        render_request_disclosure,
+    )
+    from .v2.project import project_sources
+
+    if len(args.status) != 1 or not args.source:
+        raise TraceVeilError("invalid_status_filter")
+    query = _local_query(args)
+    if query is None or query.kind is not QueryKind.HTTP_STATUS:
+        raise TraceVeilError("invalid_status_filter")
+    sources = _query_sources(
+        args.source,
+        args.kind,
+        query,
+        profile="request",
+        question=args.question,
+    )
+    plan = plan_request_disclosure(sources, target_status=args.status[0])
+    if plan.status is not SectionStatus.PASS:
+        report = {**plan.to_public_dict(), "exit_code": plan.exit_code}
+        sys.stdout.write(json.dumps(report, ensure_ascii=True, indent=2) + "\n")
+        return plan.exit_code
+
+    projection = project_sources(
+        sources,
+        profile="request",
+        question=args.question,
+        query=query,
+    )
+    rendered = render_request_disclosure(
+        projection,
+        plan,
+        envelope_format=EnvelopeFormat(args.format),
+    )
+    checked = audit_request_disclosure(
+        sources,
+        rendered.payload_bytes,
+        target_status=args.status[0],
+        question=rendered.header.question,
+        expected_header=rendered.header.to_dict(),
+    )
+    report = {
+        **checked.to_public_dict(),
+        "plan": plan.to_public_dict(),
+        "candidate": rendered.to_public_dict(),
+    }
+    if args.out is not None and checked.exit_code == 0:
+        ensure_output_not_input(args.out, args.source)
+        write_exclusive_bytes(args.out, rendered.payload_bytes)
+    sys.stdout.write(json.dumps(report, ensure_ascii=True, indent=2) + "\n")
+    return checked.exit_code
+
+
 def _demo(args: argparse.Namespace) -> int:
     from .v2.demo import build_demo_summary, render_demo_summary
 
@@ -379,6 +437,16 @@ def _parser() -> argparse.ArgumentParser:
         "--external-map", choices=("auto", "none", "external-jsonl-v1", "external-bundle-v1"), default="auto",
     )
     audit.add_argument("--credential-out", help="Create a new file with local audit provenance JSON.")
+
+    disclose = commands.add_parser(
+        "disclose", help="Create the smallest currently supported HTTP witness and audit it locally.",
+        description="Keep every answer endpoint, project only required fields, and write only after independent audit passes.",
+    )
+    disclose.set_defaults(handler=_disclose)
+    _add_query_arguments(disclose)
+    disclose.add_argument("--format", choices=tuple(fmt.value for fmt in EnvelopeFormat), default="markdown")
+    disclose.add_argument("--out", help="Create a new file with the verified witness bytes.")
+    disclose.add_argument("--question", default="", help="Optional question included in the witness header.")
 
     bench = commands.add_parser("bench", help="Run the offline synthetic A-E benchmark. Release is locked by default.")
     bench.set_defaults(handler=_bench)

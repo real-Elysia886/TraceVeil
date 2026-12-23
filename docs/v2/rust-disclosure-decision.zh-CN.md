@@ -36,6 +36,8 @@ $env:PYTHONPATH = (Join-Path $PWD 'src')
 py -3.13 -m unittest discover -s tests -p 'test_v2_03_10_disclosure.py'
 ```
 
+当前可运行的 CLI 入口是 `traceveil disclose`。它只接受 HTTP 状态查询，默认仍要求完整来源留在本机。只有独立审计返回 0 时才创建 `--out` 文件。
+
 PyO3 官方文档用于核对扩展模块边界，Hu 与 Sintos 的 ICDT 2024 论文用于核对 witness 的理论限制，LogVeil 公共仓库仅作为相关实现方向参考。本轮没有上传真实日志，也没有把公开项目的未复现实验数字当作 TraceVeil 结果。
 
 ## 下一步

@@ -99,6 +99,7 @@ python -m traceveil audit --source traceback.txt --kind python-traceback --candi
 | `scan [SOURCE] --kind KIND` | 扫描单个源；省略路径或用 `-` 从标准输入读取 |
 | `prepare [--source PATH] --kind KIND [--format FORMAT] [--out NEW_FILE]` | 生成并核验候选，支持 `markdown`（默认）和 `jsonl` |
 | `audit --source PATH --kind KIND --candidate PATH [--profile PROFILE]` | 独立核验最终候选 |
+| `disclose --source PATH --kind request-jsonl --status STATUS [--format FORMAT] [--out NEW_FILE]` | 为 HTTP 状态查询生成并独立核验最小披露见证 |
 | `bench --suite dev` | 运行公开合成开发集 |
 | `verify BEFORE AFTER --schema SCHEMA` | 旧版 JSONL 字段契约与关联核验 |
 | `transform INPUT --schema SCHEMA --output NEW_FILE` | 旧版参考实体改名 |
