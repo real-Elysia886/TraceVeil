@@ -9,7 +9,14 @@
 CLAUDE.md
 .github/copilot-instructions.md
 collaboration/
-research/
+research/*
+!research/rust_join_probe/
+!research/rust_join_probe/Cargo.toml
+!research/rust_join_probe/Cargo.lock
+!research/rust_join_probe/README.md
+!research/rust_join_probe/src/
+!research/rust_join_probe/src/lib.rs
+research/rust_join_probe/target/
 docs/v2/launcher.zh-CN.md
 docs/v2.1/launcher.zh-CN.md
 
