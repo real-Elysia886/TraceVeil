@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import unittest
 
-from traceveil.v2.wheel_check import run_wheel_check
+from tools.wheel_check import run_wheel_check
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -32,6 +32,23 @@ class WheelCheckTests(unittest.TestCase):
         self.assertIn("traceveil/cli.py", wheel_files)
         self.assertIn("traceveil/v2/service.py", wheel_files)
         self.assertIn("traceveil/v2/data/demo_share_v1.md", wheel_files)
+        for development_module in (
+            "bench_secrets",
+            "manifest",
+            "coldstart",
+            "desktop_build",
+            "package_audit",
+            "wheel_check",
+            "offline_audit",
+            "final_acceptance",
+            "adoption_kit",
+            "contest_checklist",
+            "contribution_ledger",
+            "defense_rehearsal",
+            "preflight_check",
+            "repro_catalog",
+        ):
+            self.assertNotIn(f"traceveil/v2/{development_module}.py", wheel_files)
         self.assertIn("traceveil-0.1.0.dist-info/METADATA", wheel_files)
         self.assertTrue(any(name.endswith("/share/traceveil/schemas/sysmon.json") for name in wheel_files))
         self.assertTrue(any(name.endswith("/share/traceveil/examples/sysmon.valid.jsonl") for name in wheel_files))

@@ -14,9 +14,10 @@ Design invariants:
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from .contracts import (
     ConfidenceStatus,
@@ -82,6 +83,7 @@ SECRET_KEYS: frozenset[str] = frozenset(
 ALL_HIGH_RISK_KEYS: frozenset[str] = (
     AUTH_HEADER_KEYS | PASSWORD_KEYS | SESSION_KEYS | SECRET_KEYS
 )
+_DIAGNOSTIC_KEYS = frozenset({"request_id", "req", "status", "event", "line", "file"})
 _ASCII_HIGH_RISK_KEY_VARIANTS = frozenset(
     ALL_HIGH_RISK_KEYS | {key.replace("_", "-") for key in ALL_HIGH_RISK_KEYS}
 )
@@ -200,6 +202,7 @@ _ASCII_SECRET_HINTS = (
     "akia",
     "sk-",
 )
+_ASCII_SECRET_HINT_RE = re.compile("|".join(map(re.escape, _ASCII_SECRET_HINTS)))
 
 # High-confidence structured token shapes (JWT 3-part base64url, prefixed API tokens).
 _STRUCTURED_TOKEN_RE = re.compile(
@@ -212,6 +215,11 @@ _STRUCTURED_TOKEN_RE = re.compile(
     r")"
     r"(?![A-Za-z0-9_.-])"
 )
+
+
+def may_contain_secret(text: str) -> bool:
+    """Unicode input always needs the full key scanner."""
+    return not text.isascii() or _ASCII_SECRET_HINT_RE.search(text.lower()) is not None
 
 
 def _is_standalone_auth_scheme_match(match: re.Match[str]) -> bool:
@@ -233,19 +241,11 @@ def _is_standalone_auth_scheme_match(match: re.Match[str]) -> bool:
     )
 
 
-def _normalize_key(raw_key: str) -> str:
-    if (
-        raw_key
-        and raw_key[0] not in "\"'"
-        and raw_key[-1] not in "\"'"
-        and not raw_key[0].isspace()
-        and not raw_key[-1].isspace()
-    ):
-        return raw_key.lower().replace("-", "_")
+def normalize_secret_key(raw_key: str) -> str:
     return raw_key.strip("\"'").strip().lower().replace("-", "_")
 
 
-def _category_for_key(norm_key: str) -> FindingCategory:
+def secret_category_for_key(norm_key: str) -> FindingCategory:
     if norm_key in AUTH_HEADER_KEYS:
         return FindingCategory.AUTH_HEADER
     if norm_key in PASSWORD_KEYS or norm_key in SESSION_KEYS:
@@ -253,7 +253,7 @@ def _category_for_key(norm_key: str) -> FindingCategory:
     return FindingCategory.SECRET
 
 
-def _is_safe_placeholder(raw_value: str) -> bool:
+def is_safe_placeholder(raw_value: str) -> bool:
     unquoted = raw_value.strip()
     if len(unquoted) >= 2 and unquoted[0] == unquoted[-1] and unquoted[0] in ("'", '"'):
         unquoted = unquoted[1:-1]
@@ -299,10 +299,8 @@ def detect_high_risk_in_text(
     """
     if not text:
         return ()
-    if text.isascii():
-        lowered = text.lower()
-        if not any(hint in lowered for hint in _ASCII_SECRET_HINTS):
-            return ()
+    if not may_contain_secret(text):
+        return ()
 
     raw_hits: list[
         tuple[int, int, FindingCategory, str, ConfidenceStatus, PolicyAction, str]
@@ -387,12 +385,12 @@ def detect_high_risk_in_text(
                 if raw_key.lower() not in _ASCII_HIGH_RISK_KEY_VARIANTS:
                     position = match.end()
                     continue
-                norm_key = _normalize_key(raw_key)
+                norm_key = normalize_secret_key(raw_key)
             else:
                 if _KV_ALLOWED_KEY_RE.fullmatch(raw_key) is None:
                     position = match.end()
                     continue
-                norm_key = _normalize_key(raw_key)
+                norm_key = normalize_secret_key(raw_key)
             value_match = _KV_VAL_RE.match(text, match.end())
             if value_match is None:
                 position = match.end()
@@ -402,13 +400,13 @@ def detect_high_risk_in_text(
                 position = value_match.end()
                 continue
             raw_val = value_match.group("val")
-            if _is_safe_placeholder(raw_val):
+            if is_safe_placeholder(raw_val):
                 position = value_match.end()
                 continue
             val_s, val_e = value_match.span("val")
             inner_s, inner_e = _strip_quotes_span(text, val_s, val_e)
             if inner_e > inner_s:
-                category = _category_for_key(norm_key)
+                category = secret_category_for_key(norm_key)
                 rule_id = (
                     "secret.auth_header"
                     if category is FindingCategory.AUTH_HEADER
@@ -509,49 +507,32 @@ def detect_high_risk_in_record(
     Also catches unclosed PEM markers hidden inside JSON string values and
     ensures every restricted key with a non-placeholder value is flagged.
     """
-    # Flat diagnostic JSONL rows with no secret trigger can go directly through
-    # the structured-key pass.  This avoids recompiling/scanning the full line
-    # for every ordinary app row while retaining the text path for PEM, URI,
-    # standalone scheme, and other free-text shapes.
-    normalized_keys = {
-        _normalize_key(key)
-        for key in record_obj
-        if type(key) is str
-    }
-    structured_secret_keys = {
-        "request_id", "req", "status", "event", "line", "file",
-        *ALL_HIGH_RISK_KEYS,
-    }
-    structured_only = (
-        isinstance(record_obj, Mapping)
-        and all(type(value) not in (dict, list, tuple) for value in record_obj.values())
-        and normalized_keys.issubset(structured_secret_keys)
-    )
-    value_scan_required = False
+    # Classify each field once. Keep secret values for the structured pass even
+    # when escapes, composites, or a free-text trigger require scanning the line.
+    requires_text_scan = "\\" in raw_line or "-----BEGIN " in raw_line
+    secret_fields: list[tuple[str, Any]] = []
     for key, value in record_obj.items():
-        if type(key) is not str or type(value) is not str:
+        if type(key) is not str:
+            requires_text_scan = True
             continue
-        if _normalize_key(key) in ALL_HIGH_RISK_KEYS:
-            # The structured-key pass below scans the complete encoded value.
-            continue
-        lowered_value = value.casefold() if value.isascii() else value
-        if (
-            not value.isascii()
-            or "\\" in value
-            or any(marker in lowered_value for marker in _ASCII_SECRET_HINTS)
-        ):
-            value_scan_required = True
-            break
-    requires_text_scan = (
-        not structured_only
-        or "\\" in raw_line
-        or value_scan_required
-    )
-    base_findings = list(
+        normalized = normalize_secret_key(key)
+        if type(value) not in (str, int, float, bool, type(None)):
+            requires_text_scan = True
+        if normalized in ALL_HIGH_RISK_KEYS:
+            secret_fields.append((normalized, value))
+        elif normalized not in _DIAGNOSTIC_KEYS:
+            requires_text_scan = True
+        elif not requires_text_scan and type(value) is str:
+            if "\\" in value or may_contain_secret(value):
+                requires_text_scan = True
+
+    text_findings = (
         detect_high_risk_in_text(raw_line, source=source, record=record, base_line=line)
-        if requires_text_scan
-        else ()
+        if requires_text_scan else ()
     )
+    if not secret_fields:
+        return text_findings
+    base_findings = list(text_findings)
     covered_spans = [
         (f.location.span.start, f.location.span.end)
         for f in base_findings
@@ -559,16 +540,11 @@ def detect_high_risk_in_record(
     ]
 
     extra_idx = len(base_findings)
-    for key, value in record_obj.items():
-        if type(key) is not str:
-            continue
-        norm_key = _normalize_key(key)
-        if norm_key not in ALL_HIGH_RISK_KEYS:
-            continue
+    for norm_key, value in secret_fields:
         if value is None or type(value) is bool:
             continue
         rendered_val = value if type(value) is str else str(value)
-        if _is_safe_placeholder(rendered_val):
+        if is_safe_placeholder(rendered_val):
             continue
         # Locate raw JSON-encoded token for this value inside raw_line.
         simple_ascii_value = (
@@ -584,14 +560,8 @@ def detect_high_risk_in_record(
             encoded = json.dumps(value, ensure_ascii=False, default=_json_default)
         pos = raw_line.find(encoded)
         if pos == -1:
-            if simple_ascii_value:
-                encoded = json.dumps(value, ensure_ascii=False, default=_json_default)
-                pos = raw_line.find(encoded)
-            if pos == -1:
-                encoded_ascii = json.dumps(value, ensure_ascii=True, default=_json_default)
-                pos = raw_line.find(encoded_ascii)
-                if pos != -1:
-                    encoded = encoded_ascii
+            encoded = json.dumps(value, ensure_ascii=True, default=_json_default)
+            pos = raw_line.find(encoded)
         if pos == -1:
             continue
         val_s, val_e = _strip_quotes_span(raw_line, pos, pos + len(encoded))
@@ -599,7 +569,7 @@ def detect_high_risk_in_record(
             continue
         covered_spans.append((val_s, val_e))
         extra_idx += 1
-        cat = _category_for_key(norm_key)
+        cat = secret_category_for_key(norm_key)
         base_findings.append(
             Finding(
                 finding_id=f"HR-{source}-{record}-{extra_idx:04d}",

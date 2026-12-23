@@ -21,7 +21,7 @@ from traceveil.v2.contracts import (
     TextSpan,
 )
 from traceveil.v2.detect_entities import (
-    _is_placeholder_value,
+    is_placeholder_value,
     detect_entities_in_record,
     detect_entities_in_text,
 )
@@ -34,7 +34,6 @@ from traceveil.v2.policy import resolve_policy
 from traceveil.v2.project import project_sources
 from traceveil.v2.render import render_projection
 from traceveil.v2.service import PrepareSession, prepare_candidate
-import traceveil.v2.scan_service
 from traceveil.v2.scan_service import scan_source
 
 
@@ -212,9 +211,9 @@ class V210402GenScanPerfTests(unittest.TestCase):
         self.assertFalse(any(rule in {"entity.ipv4", "entity.ipv6"} for rule, _, _ in rendered))
 
     def test_nil_uuid_placeholder_precheck_preserves_uuid_semantics(self):
-        self.assertTrue(_is_placeholder_value("00000000-0000-0000-0000-000000000000"))
-        self.assertFalse(_is_placeholder_value("12345678-1234-1234-1234-123456789abc"))
-        self.assertFalse(_is_placeholder_value("synthetic-not-a-uuid"))
+        self.assertTrue(is_placeholder_value("00000000-0000-0000-0000-000000000000"))
+        self.assertFalse(is_placeholder_value("12345678-1234-1234-1234-123456789abc"))
+        self.assertFalse(is_placeholder_value("synthetic-not-a-uuid"))
 
     def test_all_nil_uuid_wrappers_remain_placeholders_through_scan(self):
         nil_uuids = (
@@ -227,7 +226,7 @@ class V210402GenScanPerfTests(unittest.TestCase):
         for value, expected_length in zip(nil_uuids, expected_lengths):
             with self.subTest(value_length=len(value)):
                 self.assertEqual(len(value), expected_length)
-                self.assertTrue(_is_placeholder_value(value))
+                self.assertTrue(is_placeholder_value(value))
                 raw_line = json.dumps({"request_id": value, "status": 504})
                 findings = detect_entities_in_record(
                     {"request_id": value, "status": 504}, raw_line,

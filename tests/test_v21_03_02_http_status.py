@@ -281,7 +281,6 @@ class HTTPStatusQueryTests(unittest.TestCase):
         source_b = self._source_for_rows([{"request_id": "same", "event": "Timeout", "line": 42}])[0]
         # Rebind source ids through read_sources as independent files and verify
         # that an explicitly separated scope cannot create a cross-source pair.
-        from traceveil.v2.ingest import Source
         sources = (source_a, replace(source_b, source_id=2))
         candidate = self._candidate(sources, status=502)
         result = verify_request_correlation(sources, parse_external_candidate(candidate), target_status=502, source_scopes={1: "left", 2: "right"})

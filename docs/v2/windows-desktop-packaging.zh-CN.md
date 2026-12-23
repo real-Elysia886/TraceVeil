@@ -5,8 +5,8 @@
 ## 1. 构建依赖隔离原则
 
 - 核心运行时包 [`pyproject.toml`](../../pyproject.toml) 保持**零第三方运行时依赖**（`dependencies = []`），命令行与无头环境不依赖 GUI 或打包工具。
-- Windows 桌面打包使用独立构建依赖（本机默认使用 PyInstaller `--onedir --windowed`，缺失时可显式回退为隔离 wheel + venv 启动器），入口与核验逻辑位于 [`desktop_bundle.py`](../../src/traceveil/v2/desktop_bundle.py) 与 [`build_windows_desktop.py`](../../scripts/build_windows_desktop.py)。
-- 构建脚本强制要求 `--out-dir` 位于仓库目录之外，且所有中间暂存目录均位于临时目录，**严禁**在源码树生成 `build/`、`dist/` 或 `*.spec`。
+- [`build_windows_desktop.py`](../../scripts/build_windows_desktop.py) 调用仓库内的 [`tools/desktop_build.py`](../../tools/desktop_build.py) 构建产物。[`desktop_bundle.py`](../../src/traceveil/v2/desktop_bundle.py) 提供随包安装的桌面入口与窗口检查。PyInstaller 使用 `--onedir --windowed`，分发时需保留整个产物目录。也可选择隔离 wheel + venv 启动器。
+- `--build` 必须指定 `--out-dir`，目录须位于仓库外且为空或尚未创建。`--smoke` 省略该参数时会在检查结束后清理临时产物。
 
 ## 2. 三层验证区分（绝不混淆）
 

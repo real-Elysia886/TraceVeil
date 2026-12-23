@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from traceveil.v2.bench_secrets import (
+from tools.bench_secrets import (
     MARKER_PREFIX,
     build_synthetic_secret_regression_cases,
     run_secret_regression,

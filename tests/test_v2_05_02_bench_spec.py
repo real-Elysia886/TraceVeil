@@ -12,10 +12,7 @@ import unittest
 from traceveil.v2.bench_spec import (
     BENCH_MANIFEST_VERSION,
     BenchSpecError,
-    BenchmarkManifest,
-    GroundTruthCase,
     GroundTruthSpan,
-    TemplateFamilySpec,
     default_bench_manifest,
     load_split_cases,
     validate_manifest,

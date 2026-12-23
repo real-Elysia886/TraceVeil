@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
 
-from traceveil.v2.offline_audit import run_isolated_python_check
-from traceveil.v2.report_contract import validate_v2_report
+from tools.offline_audit import run_isolated_python_check
 
 PROJECT = Path(__file__).resolve().parents[1]
 PROJECT_SRC = PROJECT / "src"

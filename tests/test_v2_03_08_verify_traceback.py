@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import unittest
 
 from traceveil.v2.adapter_traceback import parse_python_traceback
@@ -10,6 +11,8 @@ from traceveil.v2.candidate_parser import parse_external_candidate
 from traceveil.v2.contracts import (
     EnvelopeFormat,
     InputKind,
+    LocalDiagnosticQuery,
+    QueryKind,
     SectionStatus,
     ShareHeader,
     ShareRecord,
@@ -44,6 +47,86 @@ def _src(text: str):
 
 
 class V20308VerifyTracebackTests(unittest.TestCase):
+    def test_source_parse_errors_precede_incomplete_or_changed_candidate_evidence(self):
+        header = "Traceback (most recent call last):\n"
+        frame = '  File "app.py", line 1, in run\n'
+        clean = _build_clean_candidate_bytes(_src(header + frame + "ValueError\n"))
+        parsed = parse_external_candidate(clean)
+        for terminal in ("", "ValueError\n"):
+            with self.subTest(terminal=terminal):
+                source = _src(header + frame.replace("line 1", "line 0") + terminal)
+                result = verify_traceback_chain(source, parsed)
+                self.assertEqual(result.status, SectionStatus.ERROR)
+                self.assertEqual(result.section.reason_codes, ("invalid_field_value",))
+                self.assertEqual(result.compared_frames, 0)
+                issue, = result.issues
+                self.assertEqual((issue.section, issue.source, issue.line), ("utility", 1, 2))
+
+    def test_oversized_source_numbers_have_a_bounded_error_diagnostic(self):
+        header = "Traceback (most recent call last):\n"
+        frame = '  File "app.py", line 1, in run\n'
+        clean = _build_clean_candidate_bytes(_src(header + frame + "ValueError\n"))
+        parsed = parse_external_candidate(clean)
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        limit = sys.int_info.str_digits_check_threshold
+        sys.set_int_max_str_digits(limit)
+        digits = "9" * (limit + 1)
+        for frames, line in (
+            (frame.replace("line 1", f"line {digits}"), 2),
+            (frame + f"  [Previous line repeated {digits} more times]\n", 3),
+        ):
+            with self.subTest(line=line):
+                result = verify_traceback_chain(_src(header + frames + "ValueError\n"), parsed)
+                self.assertEqual(result.status, SectionStatus.ERROR)
+                self.assertEqual(result.section.reason_codes, ("invalid_traceback_number",))
+                self.assertEqual(result.issues[0].line, line)
+                self.assertNotIn(digits, json.dumps(result.to_public_dict()))
+
+    def test_indices_require_exact_integers_in_candidate_bytes(self):
+        source = _src(
+            'Traceback (most recent call last):\n  File "app.py", line 1, in run\nValueError\n'
+        )
+        clean = _build_clean_candidate_bytes(source)
+        for record, key, invalid, code in (
+            (1, "chain_index", False, "traceback_chain_index_changed"),
+            (1, "frame_index", True, "traceback_frame_order_changed"),
+            (1, "line", True, "traceback_line_changed"),
+            (2, "chain_index", False, "traceback_chain_index_changed"),
+            (2, "chain_index", {}, "traceback_chain_index_changed"),
+        ):
+            with self.subTest(record=record, key=key, invalid=invalid):
+                rows = [json.loads(line) for line in clean.splitlines()]
+                rows[record]["fields"][key] = invalid
+                payload = "".join(json.dumps(row) + "\n" for row in rows).encode()
+                result = verify_traceback_chain(source, parse_external_candidate(payload))
+                self.assertEqual(result.status, SectionStatus.FAIL)
+                issue = next(item for item in result.issues if item.code == code)
+                self.assertEqual((issue.source, issue.record), (1, record))
+                self.assertEqual(issue.line, 2 if record == 1 else None)
+
+    def test_invalid_module_evidence_is_counted_without_exposing_payload(self):
+        source = _src(
+            'Traceback (most recent call last):\n  File "app.py", line 1, in run\n'
+            "ModuleNotFoundError: No module named 'demo'\n"
+        )
+        query = LocalDiagnosticQuery(QueryKind.MISSING_MODULE, allowed_modules=frozenset({"demo"}))
+        clean = _build_clean_candidate_bytes(source)
+        for key in ("relation", "exception_type", "missing_module"):
+            with self.subTest(field=key):
+                rows = [json.loads(line) for line in clean.splitlines()]
+                fields = rows[2]["fields"]
+                fields["missing_module"] = "demo"
+                fields[key] = {"private_payload": 1}
+                payload = "".join(json.dumps(row) + "\n" for row in rows).encode()
+                result = verify_traceback_chain(source, parse_external_candidate(payload), query=query)
+                self.assertEqual(result.status, SectionStatus.FAIL)
+                self.assertEqual(result.matched_count, 0)
+                self.assertEqual(result.missing_match_count, 1)
+                self.assertEqual(result.extra_match_count, 1)
+                mismatches = [i for i in result.issues if i.code == "missing_module_mismatch"]
+                self.assertEqual([(i.source, i.record, i.line) for i in mismatches], [(1, 2, 3)])
+                self.assertNotIn("private_payload", json.dumps(result.to_public_dict()))
+
     def test_v2_03_08_nested_chain_passes_clean_and_catches_line_swap_and_terminal_change(self):
         tb = (
             "Traceback (most recent call last):\n"

@@ -52,7 +52,7 @@ def write_exclusive_bytes(path, payload_bytes, *, opener=None):
         target = Path(path)
     except (TypeError, ValueError):
         raise ContractError("invalid_output_path") from None
-    open_file = opener or (lambda destination, mode: destination.open(mode))
+    open_file = opener or Path.open
     try:
         stream = open_file(target, "xb")
     except FileExistsError:
@@ -60,7 +60,7 @@ def write_exclusive_bytes(path, payload_bytes, *, opener=None):
     except (OSError, ValueError):
         raise ContractError("output_open_error") from None
 
-    failed = False
+    complete = False
     identity = None
     try:
         stat = os.fstat(stream.fileno())
@@ -69,24 +69,23 @@ def write_exclusive_bytes(path, payload_bytes, *, opener=None):
         offset = 0
         while offset < len(view):
             written = stream.write(view[offset:])
-            if type(written) is not int or written <= 0:
+            if type(written) is not int or not 0 < written <= len(view) - offset:
                 raise OSError
             offset += written
-        flush = getattr(stream, "flush", None)
-        if callable(flush):
-            flush()
+        stream.flush()
         stream.close()
-    except BaseException:
-        failed = True
-        try:
-            stream.close()
-        except BaseException:
-            pass
-        if _same_file_identity(target, identity):
-            try:
-                target.unlink()
-            except OSError:
-                pass
-    if failed:
+        complete = True
+    except (OSError, ValueError):
         raise ContractError("output_write_error") from None
+    finally:
+        if not complete:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+            if _same_file_identity(target, identity):
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
     return target

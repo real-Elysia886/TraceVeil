@@ -1,12 +1,16 @@
 """Exercise real CLI exits and malformed-input privacy boundaries."""
 
 import json
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+
+from traceveil.cli import main
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -39,6 +43,46 @@ class CommandLineTests(unittest.TestCase):
 
     def verify_command(self, *extra):
         return self.run_cli("verify", self.before, self.after, "--schema", self.schema, *extra)
+
+    def test_prepare_and_audit_validate_the_same_queries_before_reading_sources(self):
+        commands = (["prepare"], ["audit", "--candidate", "DO_NOT_READ"])
+        cases = (
+            (["--status", "100", "--status", "100"], "invalid_status_filter"),
+            (["--query", "http_status"], "invalid_status_filter"),
+            (["--status", "600"], "invalid_status_filter"),
+            (["--allow-module", "bad-name"], "invalid_allowed_modules"),
+            (["--query", "default", "--status", "404"], "incompatible_query_fields"),
+            (["--allow-module", "pkg"], "incompatible_query_fields"),
+            (["--kind", "python-traceback"], "invalid_arguments"),
+        )
+        for command in commands:
+            for flags, code in cases:
+                with self.subTest(command=command[0], flags=flags):
+                    args = [*command, "--source", "DO_NOT_READ", "--kind", "request-jsonl", *flags]
+                    stdout, stderr = StringIO(), StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        self.assertEqual(main(args), 2)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertEqual(json.loads(stderr.getvalue()), {"error": {"code": code}})
+
+    def test_bare_status_round_trips_with_hyphen_and_underscore_kind_spellings(self):
+        self.before.write_text('{"request_id":"req-a","status":502}\n', encoding="utf-8")
+        self.after.write_text('{"req":"req-a","event":"Timeout","line":8}\n', encoding="utf-8")
+        paths = ["--source", self.before, "--source", self.after]
+        candidate = self.root / "candidate.jsonl"
+        prepared = self.run_cli(
+            "prepare", *paths, "--kind", "request_jsonl", "--status", 502,
+            "--format", "jsonl", "--out", candidate,
+        )
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        audited = self.run_cli(
+            "audit", *paths, "--kind", "request-jsonl", "--kind", "request_jsonl",
+            "--candidate", candidate, "--status", 502,
+        )
+        self.assertEqual(audited.returncode, 0, audited.stderr)
+        summary = json.loads(prepared.stdout)["query_summary"]
+        self.assertEqual((summary["status"], summary["matched_count"]), (502, 1))
+        self.assertEqual(json.loads(audited.stdout)["query_summary"], summary)
 
     def test_pass_emits_machine_readable_report_and_exit_zero(self):
         result = self.verify_command()

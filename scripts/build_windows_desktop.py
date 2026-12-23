@@ -1,4 +1,4 @@
-"""Reproducible Windows desktop build & real-window smoke script (V2-04-10).
+"""Build the Windows desktop application or run an isolated window smoke test.
 
 Usage:
     py -3.13 scripts/build_windows_desktop.py --check
@@ -16,16 +16,12 @@ import tempfile
 from typing import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "src")]
 
-from traceveil.v2.desktop_bundle import (  # noqa: E402
-    build_windows_desktop_artifact,
-    check_build_script_config,
-    run_headless_double_smoke,
-    run_real_window_smoke,
+from tools.desktop_build import (
+    build_windows_desktop_artifact, check_build_script_config, desktop_output_error, run_real_window_smoke,
 )
+from traceveil.v2.desktop_bundle import run_headless_double_smoke
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -40,18 +36,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--build",
         action="store_true",
-        help="Build the reproducible Windows desktop artifact into --out-dir (Layer 2).",
+        help="Build and retain the Windows desktop artifact. Requires --out-dir.",
     )
     parser.add_argument(
         "--smoke",
         action="store_true",
-        help="Build into --out-dir and run real-window smoke from an empty working directory (Layer 3).",
+        help="Test a real window. Without --out-dir, the temporary build is removed after the test.",
     )
     parser.add_argument(
         "--out-dir",
-        dest="out_dir",
-        default=None,
-        help="External output directory (must not be inside the repository root).",
+        type=Path,
+        help="A new or empty output directory outside the repository.",
     )
     parser.add_argument(
         "--mode",
@@ -64,22 +59,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not (args.check or args.build or args.smoke):
         args.check = True
 
+    if args.build and args.out_dir is None:
+        print(json.dumps({"ok": False, "error": "build_requires_out_dir"}))
+        return 2
     if args.out_dir is not None:
-        resolved_out = Path(args.out_dir).resolve()
-        try:
-            resolved_out.relative_to(REPO_ROOT.resolve())
-        except ValueError:
-            pass
-        else:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "error": "out_dir_must_be_outside_repo_root",
-                    },
-                    ensure_ascii=False,
-                )
-            )
+        error = desktop_output_error(REPO_ROOT, args.out_dir)
+        if error:
+            print(json.dumps({"ok": False, "error": error}))
             return 2
 
     summary: dict[str, object] = {}
@@ -118,7 +104,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if ok else 1
 
     if args.out_dir is not None:
-        return _run_with_out(Path(args.out_dir))
+        return _run_with_out(args.out_dir)
     with tempfile.TemporaryDirectory(prefix="traceveil-desktop-out-") as tmp_out:
         return _run_with_out(Path(tmp_out))
 

@@ -38,11 +38,11 @@ py -3.13 -m traceveil demo --json
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $env:PYTHONPATH = Join-Path $PWD 'src'
-py -3.13 -m traceveil.v2.coldstart .
+py -3.13 -m tools.coldstart .
 py -3.13 -m unittest discover -s tests -p test_v2_01_03_compat.py -v
 ```
 
-`traceveil.v2.coldstart` 会按 `traceveil.v2.manifest` 的显式公开允许清单将文件复制到空临时目录、移除原 `PYTHONPATH` 后校验模块导入位置、离线 `demo` 与兼容回归，并在输出中明确列出实际验证环境、未验证平台和第三方试用待确认状态。
+`tools.coldstart` 会按 `tools.manifest` 的显式公开允许清单将文件复制到空临时目录、移除原 `PYTHONPATH` 后校验模块导入位置、离线 `demo` 与兼容回归，并在输出中明确列出实际验证环境、未验证平台和第三方试用待确认状态。
 
 ## 3. 公开边界与隐私承诺
 
@@ -54,7 +54,7 @@ py -3.13 -m unittest discover -s tests -p test_v2_01_03_compat.py -v
 
 以下独立任务适合外部贡献者直接认领（每项均需附合成正反例与本地测试输出）：
 
-1. **Linux / macOS 冷启动实机复现**：在 Linux 或 macOS 上运行 `traceveil.v2.coldstart` 并回报环境与结果。
+1. **Linux / macOS 冷启动实机复现**：在 Linux 或 macOS 上运行 `tools.coldstart` 并回报环境与结果。
 2. **Windows / POSIX 路径与中文用户名回归**：补充更多边界路径与同名文件消歧合成测试。
 3. **Python 堆栈格式变体**：补充嵌套异常链、重复递归帧与不同编码下的纯合成堆栈样例。
 4. **独立首次体验观察**：按 [五人试用记录空表](trial-log-template.zh-CN.md) 使用合成案例完成 90 秒上手记录（由参与者本人自愿提供，去标识保存）。

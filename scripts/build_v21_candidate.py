@@ -1,4 +1,8 @@
-"""Build or inspect an offline TraceVeil V2.1 development wheel candidate."""
+"""Build or inspect an offline TraceVeil development wheel candidate.
+
+For detached --verify or --inspect-inventory, copy tools/package_audit.py next
+to this script. No source checkout or TraceVeil installation is required.
+"""
 
 from __future__ import annotations
 
@@ -63,13 +67,15 @@ def main(argv: list[str] | None = None) -> int:
         _write_json({"error": {"code": "invalid_arguments"}})
         return 2
 
-    # A copied script can verify an installed wheel without a source checkout.
-    # In a checkout the sibling source tree supplies the current guard module.
-    source_root = PROJECT_ROOT / "src"
-    if (source_root / "traceveil" / "v2" / "package_audit.py").is_file():
-        sys.path.insert(0, str(source_root))
+    guard = Path(__file__).resolve().with_name("package_audit.py")
+    if not guard.is_file():
+        guard = PROJECT_ROOT / "tools" / "package_audit.py"
+    if not guard.is_file():
+        _write_json({"error": {"code": "candidate_guard_unavailable"}})
+        return 2
+    sys.path.insert(0, str(guard.parent))
     try:
-        from traceveil.v2.package_audit import (
+        from package_audit import (
             PackageAuditError,
             build_wheel_candidate,
             inspect_wheel_inventory,

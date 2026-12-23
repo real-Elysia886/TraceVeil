@@ -1,13 +1,11 @@
 """Strict request-log JSONL adapter with source-positioned, redacted results."""
 
 from dataclasses import dataclass, field
-import json
 from json.decoder import scanstring
-from typing import Any
 
 from .contracts import (
-    ContractError, ExitCode, InputKind, IssueRef, Location, Record, RecordKind,
-    SectionResult, SectionStatus, Source, TextSpan,
+    ContractError, ExitCode, FindingCategory, InputKind, IssueRef, Location, Record, RecordKind,
+    SectionResult, SectionStatus, Source, TextSpan, parse_json_object,
 )
 
 
@@ -20,8 +18,51 @@ class RequestJSONLConfig:
     event_field: str = "event"
     line_field: str = "line"
 
+    def reserved_keys(self) -> set[str]:
+        """Skip bound columns, their dotted roots and the literal local row id."""
+        names = {*self.request_fields, self.status_field, self.event_field, self.line_field}
+        return names | {name.partition(".")[0] for name in names} | {"id"}
+
 
 DEFAULT_REQUEST_CONFIG = RequestJSONLConfig()
+
+# Detection also looks for identities outside this finite projection schema.
+_ENTITY_FIELDS = {
+    "host": ("host", FindingCategory.HOST),
+    "hostname": ("host", FindingCategory.HOST),
+    "fqdn": ("host", FindingCategory.HOST),
+    "server": ("host", FindingCategory.HOST),
+    "user": ("user", FindingCategory.USER_IDENTITY),
+    "username": ("user", FindingCategory.USER_IDENTITY),
+    "email": ("email", FindingCategory.EMAIL),
+    "user_email": ("email", FindingCategory.EMAIL),
+    "ip": ("ip", FindingCategory.IP_ADDRESS),
+    "client_ip": ("ip", FindingCategory.IP_ADDRESS),
+    "source_ip": ("ip", FindingCategory.IP_ADDRESS),
+    "dest_ip": ("ip", FindingCategory.IP_ADDRESS),
+    "file": ("file", FindingCategory.FILENAME),
+}
+
+
+def normalize_request_key(key: str) -> str:
+    return key.strip().lower().replace("-", "_")
+
+
+def request_entity_field(name: str, value: object) -> tuple[str, FindingCategory] | None:
+    """A known column name does not make an object, number or blank string a supported identity."""
+    if type(value) is str and value.strip():
+        return _ENTITY_FIELDS.get(name)
+    return None
+
+
+def uncovered_field_issue(location: Location, value: object) -> IssueRef:
+    is_text = type(value) is str and bool(value.strip())
+    return IssueRef(
+        code="uncovered_free_text" if is_text else "dropped_unapproved_field",
+        section="coverage", severity="review",
+        source=location.source, record=location.record, line=location.line,
+        category=FindingCategory.UNCOVERED_TEXT if is_text else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,40 +109,6 @@ class AdapterResult:
             "records": [record.to_public_dict() for record in self.records],
             "issues": [issue.to_public_dict() for issue in self.issues],
         }
-
-
-def _pairs(items):
-    output = {}
-    for key, value in items:
-        if key in output:
-            raise ContractError("duplicate_json_key")
-        output[key] = value
-    return output
-
-
-def _constant(_token):
-    raise ContractError("nonfinite_json_number")
-
-
-def _decode_line(text):
-    failed = False
-    value = None
-    code = "invalid_json"
-    try:
-        value = json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant)
-    except ContractError as error:
-        failed = True
-        code = error.code
-    except RecursionError:
-        failed = True
-        code = "input_too_deep"
-    except (ValueError, OverflowError):
-        failed = True
-    if failed:
-        raise ContractError(code)
-    if type(value) is not dict:
-        raise ContractError("record_not_object")
-    return value
 
 
 def _scan_string(text, start):
@@ -161,39 +168,6 @@ def _object_value_spans(text, start, absolute_base):
     if start >= len(text) or text[start] != "{":
         raise ValueError
     spans = {}
-    if (
-        text.find(" ") < 0
-        and text.find("\t") < 0
-        and text.find("\r") < 0
-        and text.find("\n") < 0
-    ):
-        cursor = start + 1
-        if cursor < len(text) and text[cursor] == "}":
-            return spans
-        while cursor < len(text):
-            key_start = cursor
-            if text[key_start] != '"':
-                raise ValueError
-            key, key_end = scanstring(text, key_start + 1, True)
-            if key_end >= len(text) or text[key_end] != ":":
-                raise ValueError
-            value_start = key_end + 1
-            value_end = _scan_value(text, value_start)
-            spans[key] = (
-                absolute_base + value_start,
-                absolute_base + value_end,
-                value_start,
-                value_end,
-            )
-            cursor = value_end
-            if cursor < len(text) and text[cursor] == ",":
-                cursor += 1
-                continue
-            if cursor < len(text) and text[cursor] == "}":
-                return spans
-            raise ValueError
-        raise ValueError
-
     cursor = _skip_space(text, start + 1)
     if cursor < len(text) and text[cursor] == "}":
         return spans
@@ -223,44 +197,31 @@ def _object_value_spans(text, start, absolute_base):
     raise ValueError
 
 
-def _resolve_nested(document, text, spans, path, absolute_base):
-    if "." not in path:
-        entry = spans.get(path)
-        if entry is None:
-            return None, None, None
-        start, end, _, _ = entry
-        return document[path], (start, end), None
+_MISSING = object()
+_AMBIGUOUS = object()
 
-    parts = path.split(".")
-    literal = path in document
-    nested = True
-    current = document
-    current_start = 0
-    current_base = absolute_base
-    nested_span = None
-    for part in parts:
-        if type(current) is not dict or part not in current:
-            nested = False
-            break
-        child_spans = _object_value_spans(text, current_start, current_base)
-        entry = child_spans.get(part)
-        if entry is None:
-            nested = False
-            break
-        nested_span = entry
-        current = current[part]
-        current_start = entry[2]
-        current_base = absolute_base
-    literal_span = spans.get(path) if literal else None
-    if literal and nested and len(parts) > 1:
-        return None, None, "ambiguous_field_path"
-    if literal:
-        start, end, _, _ = literal_span
-        return document[path], (start, end), None
-    if nested:
-        start, end, _, _ = nested_span
-        return current, (start, end), None
-    return None, None, None
+
+def _resolve_field(document, text, spans, path, offset):
+    """Resolve literal and dotted names independently of optional token coordinates."""
+    literal = document.get(path, _MISSING)
+    if "." in path:
+        current, members = document, spans
+        parts = path.split(".")
+        for index, part in enumerate(parts):
+            if type(current) is not dict or part not in current:
+                break
+            current = current[part]
+            if members is not None:
+                entry = members[part]
+                if index + 1 < len(parts) and type(current) is dict:
+                    members = _object_value_spans(text, entry[2], offset)
+        else:
+            if literal is not _MISSING:
+                return _AMBIGUOUS, None
+            return current, None if spans is None else entry[:2]
+    if literal is _MISSING or spans is None:
+        return literal, None
+    return literal, spans[path][:2]
 
 
 def _valid_config(config):
@@ -271,8 +232,6 @@ def _valid_config(config):
     names = list(config.request_fields) + [config.status_field, config.event_field, config.line_field]
     if any(type(name) is not str or not name or any(not part for part in name.split("."))
            for name in names):
-        return False
-    if len(set(config.request_fields)) != len(config.request_fields):
         return False
     return len(set(names)) == len(names)
 
@@ -297,13 +256,17 @@ def _review_issue(source_id, record_index, code):
     )
 
 
-def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG, _fast: bool = False):
+def adapt_jsonl_source(
+    source: Source, *, config: RequestJSONLConfig = DEFAULT_REQUEST_CONFIG, include_field_spans: bool = True,
+) -> AdapterResult:
     """Parse one declared request-JSONL Source into internal Records.
 
     Malformed declared JSONL is an atomic ERROR. Valid but incomplete or
     ambiguous records remain available as internal records with REVIEW status.
     Public fields are a finite diagnostic projection; identifiers and every
     undeclared/unknown field remain only in repr-redacted raw_fields.
+    Callers that need only record coordinates can skip the extra token scan.
+    Strict decoding, field resolution and physical line positions are identical.
     """
     if not isinstance(source, Source):
         return _error_result(1, "invalid_source")
@@ -324,10 +287,9 @@ def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG, _fast: bool = F
     offset = 0
     for record_index, physical_line in enumerate(lines, 1):
         text = physical_line.rstrip("\r\n")
-        fast_mode = bool(_fast and config == DEFAULT_REQUEST_CONFIG and text and text[0] == "{" and " " not in text and "\t" not in text)
         try:
-            document = _decode_line(text)
-            members = {} if fast_mode else _object_value_spans(text, _skip_space(text, 0), offset)
+            document = parse_json_object(text)
+            members = _object_value_spans(text, _skip_space(text, 0), offset) if include_field_spans else None
         except ContractError as error:
             return _error_result(source.source_id, error.code, record_index)
         except (ValueError, RecursionError):
@@ -335,27 +297,16 @@ def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG, _fast: bool = F
 
         line_span = _span(offset, offset + len(text))
         location = Location(source.source_id, record_index, record_index, line_span)
-        raw_fields = document
         public_fields = {}
         resolved_fields = {}
 
         request_matches = []
         ambiguous_path = False
         for request_field in config.request_fields:
-            if fast_mode and "." not in request_field:
-                value, value_span, problem = (
-                    (document[request_field], None, None)
-                    if request_field in document else (None, None, None)
-                )
-            else:
-                value, value_span, problem = _resolve_nested(
-                    document, text, members, request_field, offset,
-                )
-            if problem == "ambiguous_field_path":
+            value, value_span = _resolve_field(document, text, members, request_field, offset)
+            if value is _AMBIGUOUS:
                 ambiguous_path = True
-            elif value_span is not None or (
-                fast_mode and "." not in request_field and request_field in document
-            ):
+            elif value is not _MISSING:
                 request_matches.append((request_field, value, value_span))
         if ambiguous_path:
             issues.append(_review_issue(source.source_id, record_index, "ambiguous_field_path"))
@@ -383,17 +334,11 @@ def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG, _fast: bool = F
             (config.event_field, "event", "invalid_event_type"),
             (config.line_field, "line", "invalid_line_type"),
         ):
-            if fast_mode and "." not in config_name:
-                value, value_span, problem = (
-                    (document[config_name], None, None)
-                    if config_name in document else (None, None, None)
-                )
-            else:
-                value, value_span, problem = _resolve_nested(document, text, members, config_name, offset)
-            if problem == "ambiguous_field_path":
+            value, value_span = _resolve_field(document, text, members, config_name, offset)
+            if value is _AMBIGUOUS:
                 issues.append(_review_issue(source.source_id, record_index, "ambiguous_field_path"))
                 continue
-            if value_span is None and (not fast_mode or config_name not in document):
+            if value is _MISSING:
                 continue
             supported = (
                 type(value) is int if public_name in {"status", "line"}
@@ -421,7 +366,7 @@ def adapt_jsonl_source(source, *, config=DEFAULT_REQUEST_CONFIG, _fast: bool = F
                 location,
                 RecordKind.REQUEST_RECORD,
                 text,
-                raw_fields,
+                document,
                 public_fields,
                 resolved_fields,
             )

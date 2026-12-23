@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 BENCH_MANIFEST_VERSION = "traceveil-bench-manifest-v1"
 ALLOWED_SPLITS: frozenset[str] = frozenset({"dev", "validation", "frozen"})

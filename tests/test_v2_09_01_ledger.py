@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from traceveil.v2.contribution_ledger import (
+from tools.contribution_ledger import (
     ActorEntry,
     IssueEntry,
     LedgerError,

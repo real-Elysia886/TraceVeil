@@ -19,6 +19,56 @@ EXPECTED_504_POSITIONS = ((1, 1), (1, 2), (2, 1), (2, 2))
 
 
 class V20305CandidateParserTests(unittest.TestCase):
+    def test_header_containers_and_null_question_cannot_pass_or_crash(self):
+        lines = FROZEN_MD.read_text(encoding="utf-8").splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("{"))
+        header = json.loads(lines[index])
+        for field, value, code in (
+            ("format", {}, "unsupported_format"), ("profile", ["request"], "unsupported_profile"),
+            ("question", None, "invalid_question"), ("query", "default", "unexpected_field"),
+        ):
+            with self.subTest(field=field):
+                lines[index] = json.dumps({**header, field: value})
+                payload = "\n".join(lines).encode()
+                result = parse_external_candidate(payload)
+                self.assertEqual(result.status, SectionStatus.REVIEW)
+                self.assertIn(code, result.reason_codes)
+                self.assertEqual(result.raw_text, payload.decode())
+
+    def test_escaped_lone_surrogate_produces_a_fixed_candidate_error(self):
+        for mapping, raw in (
+            ("auto", FROZEN_JSONL.read_bytes().replace(b'"question":"', b'"question":"\\ud800')),
+            ("external-jsonl-v1", b'{"req":"\\ud800","status":504}'),
+        ):
+            with self.subTest(mapping=mapping):
+                result = parse_external_candidate(raw, external_mapping=mapping)
+                self.assertIs(result.status, SectionStatus.ERROR)
+                self.assertIn("invalid_utf8", result.reason_codes)
+
+    def test_nonfinite_or_unpaired_unicode_in_unmapped_metadata_cannot_pass(self):
+        for extra, code in (
+            (rb'"debug":[1e999]', "nonfinite_json_number"),
+            (rb'"debug":["\ud800"]', "invalid_utf8"),
+            (rb'"\uDC00":"value"', "invalid_utf8"),
+        ):
+            with self.subTest(extra=extra):
+                raw = b'{"req":"alias","status":504,' + extra + b'}'
+                parsed = parse_external_candidate(raw)
+                self.assertIs(parsed.status, SectionStatus.ERROR)
+                self.assertIn(code, parsed.reason_codes)
+        valid = rb'{"req":"alias","status":504,"debug":["\ud83d\ude80","\\ud800"]}'
+        self.assertIs(parse_external_candidate(valid).status, SectionStatus.PASS)
+
+    def test_unknown_native_field_types_require_review_but_remain_scannable(self):
+        header, first, *_ = FROZEN_JSONL.read_bytes().splitlines()
+        obj = json.loads(first)
+        obj["fields"]["status"] = True
+        payload = header + b"\n" + json.dumps(obj).encode()
+        parsed = parse_external_candidate(payload)
+        self.assertEqual(parsed.status, SectionStatus.REVIEW)
+        self.assertIn("invalid_field_type", parsed.reason_codes)
+        self.assertIs(parsed.records[0].fields["status"], True)
+
     def test_v2_03_05_parses_frozen_markdown_and_jsonl_independently_of_renderer(self):
         md_bytes = FROZEN_MD.read_bytes()
         jsonl_bytes = FROZEN_JSONL.read_bytes()
@@ -120,6 +170,21 @@ class V20305CandidateParserTests(unittest.TestCase):
         self.assertIn("unsupported_candidate_format", result.reason_codes)
         self.assertIsNone(result.envelope_format)
         self.assertEqual(result.raw_text, third_party.decode("utf-8"))
+
+    def test_pretty_printed_third_party_json_is_reviewed_as_one_document(self):
+        payload = json.dumps(
+            {
+                "request_id": "EXTERNAL_REQUEST_123",
+                "status": 504,
+                "details": {"message": "gateway timeout"},
+            },
+            indent=2,
+        ).encode("utf-8")
+        result = parse_external_candidate(payload, external_mapping="auto")
+        self.assertIs(result.status, SectionStatus.REVIEW)
+        self.assertIn("unsupported_candidate_format", result.reason_codes)
+        self.assertNotIn("invalid_json", result.reason_codes)
+        self.assertFalse(result.external_mapped)
 
     def test_v2_03_05_corrupted_utf8_and_declared_syntax_errors_return_error(self):
         # Corrupted UTF-8 bytes -> ERROR (exit 2).

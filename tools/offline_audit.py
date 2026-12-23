@@ -26,8 +26,8 @@ import sys
 import tempfile
 from typing import Any, Collection, Sequence
 
-from .contracts import EnvelopeFormat, InputKind
-from .desktop_app import DesktopAppController
+from traceveil.v2.contracts import InputKind
+from traceveil.v2.desktop_app import DesktopAppController
 
 SYSTEM_BOUNDARIES: dict[str, tuple[str, ...]] = {
     "covered": (

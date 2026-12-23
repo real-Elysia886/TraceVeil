@@ -9,7 +9,7 @@
 ```powershell
 $env:PYTHONPATH = (Join-Path $PWD 'src')
 $env:PYTHONDONTWRITEBYTECODE = '1'
-py -3.13 -m traceveil.v2.package_audit
+py -3.13 -m tools.package_audit .
 ```
 
 核查器将必要的源码、`pyproject.toml`、README、许可、V2 合成包资源及声明的 schema/example 文件复制到仓库外的临时目录；在那里构建两份 wheel，比较解压后的成员和逻辑内容，再将第一份安装到全新的临时虚拟环境。pip 禁用索引和依赖下载。安装后的命令从另一个临时工作目录运行，导入位置必须落在该虚拟环境内。测试进程还会屏蔽 `tkinter` 导入，验证 CLI 冒烟不依赖图形模块。临时 wheel、虚拟环境和候选文件会在核查结束后清理。

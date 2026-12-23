@@ -6,9 +6,10 @@ import unittest
 
 from traceveil.v2.contracts import (
     ContractError, InputKind, Location, RecordKind, SectionStatus, Source, SourceOrigin,
+    strict_json_loads,
 )
 from traceveil.v2.adapter_jsonl import (
-    DEFAULT_REQUEST_CONFIG, FieldSpan, RequestJSONLConfig, adapt_jsonl_source,
+    FieldSpan, RequestJSONLConfig, adapt_jsonl_source,
 )
 
 
@@ -28,6 +29,34 @@ def read_case(path, source_id):
 
 
 class JSONLRequestAdapterTests(unittest.TestCase):
+    def test_strict_json_decoder_rejects_literal_and_escaped_surrogate_scalars(self):
+        for text in ('{"x":"\ud800"}', '{"x":"\\ud800"}'):
+            with self.subTest(text=repr(text)), self.assertRaises(ContractError) as caught:
+                strict_json_loads(text)
+            self.assertEqual(caught.exception.code, "invalid_unicode")
+
+    def test_coordinate_free_reads_retain_validation_bindings_and_line_positions(self):
+        for raw, fields in (
+            (' {"request": {"id":"\\u5408"}, "status":504}\r\n', ("request.id",)),
+            ('{"request.id":"a","request":{"id":"b"}}\n', ("request.id",)),
+            ('{"request_id":null,"status":null}\n{"req":12,"line":42}\n', ("request_id", "req")),
+            ('{"req":true,"request_id":"x"}\n', ("request_id", "req")),
+            ('{"req":"x","req":"y"}\n', ("req",)),
+            ('{"req":"x","v":NaN}\n', ("req",)),
+            ('{"req":"x","unknown":{"nested":[1,2]}}\n', ("req",)),
+        ):
+            with self.subTest(raw=raw):
+                src = source_from_text(raw)
+                config = RequestJSONLConfig(request_fields=fields)
+                full = adapt_jsonl_source(src, config=config)
+                basic = adapt_jsonl_source(src, config=config, include_field_spans=False)
+                self.assertEqual(basic.records, full.records)
+                self.assertEqual(basic.issues, full.issues)
+                self.assertEqual(basic.result, full.result)
+                self.assertEqual(basic.field_spans, ())
+        self.assertEqual(adapt_jsonl_source(source_from_text('  {"r":{"id":2}}'),
+                         config=RequestJSONLConfig(request_fields=("r.id",))).exit_code, 0)
+
     def test_case504_four_records_and_noid_variants_keep_ordinals_and_links(self):
         pairs = (
             (CASE / "gateway.jsonl", CASE / "app.jsonl"),
@@ -163,6 +192,7 @@ class JSONLRequestAdapterTests(unittest.TestCase):
             ('{"request_id":"DUPLICATE_SYNTHETIC","request_id":"other","status":504}\n', "duplicate_json_key"),
             ('{"request_id":"REQ","status":NaN}\n', "nonfinite_json_number"),
             ('{"request_id":"REQ","status":Infinity}\n', "nonfinite_json_number"),
+            ('{"request_id":"REQ","vendor":[1e999]}\n', "nonfinite_json_number"),
             ('{"request_id":"REQ",BROKEN}\n', "invalid_json"),
             ('["REQ",504]\n', "record_not_object"),
         )

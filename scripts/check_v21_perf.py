@@ -16,13 +16,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from traceveil.v2.candidate_parser import parse_external_candidate
-from traceveil.v2.contracts import EnvelopeFormat, InputKind
+from traceveil.v2.contracts import InputKind
 from traceveil.v2.ingest import paste_input, read_sources
 from traceveil.v2.perf_bench import (
     HISTORICAL_BASELINE_NOTE,
     LOCKED_SAMPLE_504_MATCH_COUNT,
     LOCKED_SAMPLE_BYTES,
-    LOCKED_SAMPLE_COMBINED_SHA256,
     _canonical_json_bytes,
     _perf_source_tree_sha256,
     build_1mib_representative_sample,
@@ -30,7 +29,6 @@ from traceveil.v2.perf_bench import (
     run_locked_perf_protocol,
     verify_perf_protocol_report,
 )
-from traceveil.v2.service import audit_candidate, prepare_candidate
 from traceveil.v2.verify_request import verify_request_correlation
 from traceveil.v2.provenance_sig import read_trusted_public_key
 

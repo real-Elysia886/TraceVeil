@@ -19,7 +19,7 @@ import tempfile
 import time
 from typing import Any, Mapping, Sequence
 
-from .offline_audit import run_isolated_python_check
+from tools.offline_audit import run_isolated_python_check
 
 TIME_BUDGET_SECONDS = 180.0
 CASE504_REL = Path("src/traceveil/v2/data/case504")

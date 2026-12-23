@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 from traceveil.v2.contracts import ContractError
 from traceveil.v2.safe_io import ensure_output_not_input, write_exclusive_bytes

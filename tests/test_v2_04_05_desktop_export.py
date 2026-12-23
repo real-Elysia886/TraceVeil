@@ -44,6 +44,21 @@ class _StaticPicker:
 
 
 class V20405DesktopExportTests(unittest.TestCase):
+    def test_interrupt_during_save_cleans_only_the_partial_and_propagates(self):
+        ctrl = DesktopAppController(_ToggleFailClipboard())
+        ctrl.load_demo()
+
+        def interrupt(path, mode):
+            stream = mock.Mock(wraps=path.open(mode))
+            stream.write.side_effect = KeyboardInterrupt
+            return stream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "interrupted.md"
+            with self.assertRaises(KeyboardInterrupt):
+                ctrl.save_verified_snapshot(path, opener=interrupt)
+            self.assertFalse(path.exists())
+
     def test_v2_04_05_controller_matches_cli_prepare_and_preview_clipboard_file_bytes_are_identical_without_rerender(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

@@ -16,6 +16,7 @@ from traceveil.v2.contracts import (
     InputKind,
     Location,
     PolicyAction,
+    SectionStatus,
     TextSpan,
 )
 from traceveil.v2.ingest import file_input, paste_input, read_sources
@@ -41,6 +42,60 @@ CLEAN_TRACEBACK = (
 
 
 class V20310ServiceTests(unittest.TestCase):
+    def test_request_gateway_with_file_metadata_uses_record_contract(self):
+        sources = read_sources([
+            paste_input(
+                '{"req":"r-12345","status":504,"file":"hello.py"}\n'
+                '{"req":"r-12345","event":"TimeoutError","line":22}\n',
+                declared_kind=InputKind.REQUEST_JSONL,
+            ),
+        ])
+        prepared = prepare_candidate(sources)
+        self.assertTrue(prepared.approved, prepared.report.to_public_json())
+        audited = audit_candidate(sources, prepared.snapshot.payload_bytes)
+        self.assertEqual(audited.exit_code, 0, audited.report.to_public_json())
+
+    def test_uncovered_request_metadata_blocks_prepare_and_independent_audit(self):
+        def sources_with(**extra):
+            gateway = {"request_id": "req-example", "status": 504, "id": "local-row", **extra}
+            app = {"req": "req-example", "event": "Timeout", "line": 42}
+            return read_sources([
+                paste_input(json.dumps(row) + "\n", declared_kind=InputKind.REQUEST_JSONL)
+                for row in (gateway, app)
+            ])
+
+        clean = prepare_candidate(sources_with())
+        self.assertTrue(clean.approved)
+        self.assertIsNotNone(clean.snapshot)
+        for name, value in (
+            ("user", {"email": "synthetic@example.invalid"}), ("host", 42), ("ip", []),
+            ("file", False), ("file", "   "), ("User-Email", ""), ("ID", "unknown text"),
+        ):
+            with self.subTest(field=name, value=value):
+                sources = sources_with(**{name: value})
+                projection = project_mod.project_sources(sources)
+                prepared = prepare_candidate(sources)
+                audited = audit_candidate(sources, clean.snapshot.payload_bytes)
+                code = "uncovered_free_text" if name == "ID" else "dropped_unapproved_field"
+                self.assertIn(code, projection.reason_codes)
+                self.assertIsNone(prepared.snapshot)
+                for outcome in (prepared, audited):
+                    self.assertEqual(outcome.exit_code, 3)
+                    self.assertIs(outcome.report.coverage.status, SectionStatus.REVIEW)
+                    self.assertIn(code, outcome.report.coverage.reason_codes)
+                    self.assertEqual(outcome.report.metrics.uncovered_segments, 1)
+
+    def test_prepare_now_releases_its_pending_token_when_verification_raises(self):
+        session = PrepareSession()
+        session.set_sources(self._case504_sources())
+        self.assertTrue(session.prepare_now().approved)
+        with mock.patch("traceveil.v2.service.prepare_candidate", side_effect=RuntimeError("worker failed")):
+            with self.assertRaisesRegex(RuntimeError, "worker failed"):
+                session.prepare_now()
+        self.assertFalse(session.busy)
+        self.assertIsNone(session.active_snapshot)
+        self.assertTrue(session.prepare_now().approved)
+
     def _case504_sources(self):
         return read_sources(
             [

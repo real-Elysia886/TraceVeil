@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import random
 from collections.abc import Sequence
-from typing import Any
 
 from .bench_families_core import _SourceBuilder
 from .bench_spec import (

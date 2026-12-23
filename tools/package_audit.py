@@ -10,11 +10,13 @@ from __future__ import annotations
 import base64
 import csv
 from dataclasses import dataclass, field
-from email.parser import BytesParser
+from email.message import Message
+from email.parser import HeaderParser
 import hashlib
 import importlib.metadata
 import importlib.util
 import io
+from itertools import product
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -41,9 +43,7 @@ _BANNED_NAMES = frozenset({
     "AGENTS.md", "CLAUDE.md", "CODEX_BRIEF.md", "ANTIGRAVITY_BRIEF.md",
     "dual.zh-CN.md", "launcher.zh-CN.md", ".env", ".env.local", "id_rsa",
 })
-_DIST_INFO_FILES = frozenset({
-    "METADATA", "WHEEL", "RECORD", "entry_points.txt", "top_level.txt",
-})
+_DIST_INFO_FILES = frozenset({"METADATA", "WHEEL", "RECORD", "entry_points.txt"})
 _EXPECTED_SYNTHETIC_DATA = frozenset({
     "case504/app.jsonl",
     "case504/app_noid.jsonl",
@@ -67,26 +67,19 @@ _EXPECTED_EXAMPLE_FILES = frozenset({
     "sysmon.text-leak.jsonl",
     "sysmon.valid.jsonl",
 })
-_PACKAGE_ROOT_FILES = frozenset({"__init__.py", "__main__.py"})
 _PACKAGE_PYTHON_FILES = frozenset({
     "__init__.py", "__main__.py", "cli.py", "core.py",
 }) | frozenset("v2/" + name + ".py" for name in (
-    "__init__", "adapter_jsonl", "adapter_terminal", "adapter_traceback", "adoption_kit",
+    "__init__", "adapter_jsonl", "adapter_terminal", "adapter_traceback",
     "aliasing", "bench_baselines", "bench_eval_e", "bench_families_core", "bench_families_extra",
-    "bench_pair_cd", "bench_runner", "bench_secrets", "bench_spec", "candidate_parser",
-    "case504_query", "coldstart", "contest_checklist", "contracts", "contribution_ledger",
-    "defense_rehearsal", "demo", "demo_sample", "desktop_app", "desktop_bundle", "desktop_proto",
-    "detect_entities", "detect_secrets", "final_acceptance", "ingest", "manifest", "offline_audit",
-    "package_audit", "perf_bench", "policy", "preflight_check", "project", "provenance_sig", "release_bench",
-    "release_gate", "render", "report_contract", "reporting", "repro_catalog", "safe_io",
+    "bench_pair_cd", "bench_runner", "bench_spec", "candidate_parser",
+    "case504_query", "contracts", "demo", "demo_sample", "desktop_app",
+    "desktop_bundle", "desktop_proto", "detect_entities", "detect_secrets", "disclosure", "ingest",
+    "perf_bench", "policy", "project", "provenance_sig", "release_bench", "release_gate",
+    "render", "report_contract", "report_extensions", "reporting", "safe_io",
     "scan_service", "service", "third_party_adapter", "verify_privacy", "verify_request",
-    "verify_traceback", "wheel_check",
+    "verify_traceback",
 ))
-_REQUIRED_V2_MODULES = frozenset({
-    "traceveil/__init__.py", "traceveil/__main__.py", "traceveil/cli.py",
-    "traceveil/v2/__init__.py", "traceveil/v2/service.py", "traceveil/v2/scan_service.py",
-    "traceveil/v2/provenance_sig.py",
-})
 _SAFE_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.!+_-]{0,95}\Z")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _MANIFEST_FORMAT = "traceveil-candidate-manifest-v1"
@@ -238,22 +231,19 @@ def _source_input_paths(root: Path) -> tuple[Path, ...]:
 
 def _source_manifest(root: Path, paths: tuple[Path, ...]) -> tuple[tuple[SourceFileDigest, ...], str]:
     entries: list[SourceFileDigest] = []
-    lines: list[str] = []
-    read_failed = False
-    for path in paths:
-        raw = None
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            read_failed = True
-        if raw is not None:
-            relative = path.relative_to(root).as_posix()
-            digest = _sha256(raw)
-            entries.append(SourceFileDigest(relative, digest))
-            lines.append(f"{relative}\0{digest}\n")
-    if read_failed or len(entries) != len(paths):
-        _raise("package_source_read_error")
-    return tuple(entries), _sha256("".join(lines).encode("utf-8"))
+    try:
+        for path in paths:
+            entries.append(SourceFileDigest(path.relative_to(root).as_posix(), _sha256(path.read_bytes())))
+    except OSError:
+        pass
+    else:
+        return tuple(entries), _source_digest(entries)
+    _raise("package_source_read_error")
+
+
+def _source_digest(entries: list[SourceFileDigest]) -> str:
+    lines = (f"{entry.path}\0{entry.sha256}\n" for entry in entries)
+    return _sha256("".join(lines).encode("utf-8"))
 
 
 def _artifact_state(root: Path) -> tuple[str, ...]:
@@ -263,9 +253,13 @@ def _artifact_state(root: Path) -> tuple[str, ...]:
     return tuple(sorted(p.relative_to(root).as_posix() for p in paths if p.exists()))
 
 
-def _copy_build_inputs(root: Path, destination: Path) -> None:
+def copy_build_inputs(root: Path, destination: Path) -> None:
+    """Stage only approved wheel and desktop inputs outside the source tree."""
+    if destination.resolve().is_relative_to(root.resolve()):
+        _raise("package_temp_inside_source")
     copy_failed = False
     try:
+        destination.mkdir(parents=True)
         for path in _source_input_paths(root):
             target = destination / path.relative_to(root)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -276,7 +270,8 @@ def _copy_build_inputs(root: Path, destination: Path) -> None:
         _raise("package_build_copy_failed")
 
 
-def _base_environment(*, isolated: bool) -> dict[str, str]:
+def build_environment(*, isolated: bool) -> dict[str, str]:
+    """Keep the host checkout and package indexes out of build and smoke processes."""
     environment = dict(os.environ)
     for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL"):
         environment.pop(key, None)
@@ -338,7 +333,7 @@ def _build_wheel(
 ) -> Path:
     tools = _detect_build_tools() if build_tools is None else build_tools
     wheelhouse.mkdir()
-    environment = _base_environment(isolated=False)
+    environment = build_environment(isolated=False)
     result = None
     if tools["builder"]["name"] == "build":
         result = _run(
@@ -387,40 +382,20 @@ def _build_wheel(
     return wheels[0]
 
 
-def _expected_archive_members(root: Path) -> tuple[set[str], set[str], dict[str, str]]:
-    _source_input_paths(root)
-    package = root / "src" / "traceveil"
-    package_hashes = {
-        "traceveil/" + path.relative_to(package).as_posix(): _sha256(path.read_bytes())
-        for path in package.rglob("*")
-        if path.is_file() and path.suffix != ".pyc" and "__pycache__" not in path.parts
-    }
-    package_members = set(package_hashes)
-    share_members: set[str] = set()
-    share_hashes: dict[str, str] = {}
-    for directory, pattern in ((root / "schemas", "*.json"), (root / "examples", "*.jsonl")):
-        if not directory.is_dir():
-            continue
-        destination = "schemas" if directory.name == "schemas" else "examples"
-        for path in directory.glob(pattern):
-            if not path.is_file():
-                continue
-            relative = f"share/traceveil/{destination}/{path.name}"
-            share_members.add(relative)
-            share_hashes[relative] = _sha256(path.read_bytes())
-    return package_members, share_members, {**package_hashes, **share_hashes}
+def build_clean_wheel(root: Path, scratch: Path, tools: dict[str, object] | None = None) -> Path:
+    """Build one wheel from the approved source files in a fresh staging directory."""
+    build_root = scratch / "project"
+    copy_build_inputs(root, build_root)
+    return _build_wheel(build_root, scratch / "wheelhouse", build_tools=tools)
 
 
-def _workspace_or_home_path_present(raw: bytes, source_root: Path) -> bool:
-    root = source_root.resolve()
-    home = Path.home().resolve()
-    variants = {
-        str(root).encode("utf-8"),
-        str(root).replace("\\", "/").encode("utf-8"),
-        str(home).encode("utf-8"),
-        str(home).replace("\\", "/").encode("utf-8"),
-    }
-    return any(marker and marker in raw for marker in variants)
+def _verified_rebuild(root: Path, scratch: Path, tools: dict[str, object]) -> tuple[Path, _ArchiveInspection]:
+    first = build_clean_wheel(root, scratch / "a", tools)
+    second = build_clean_wheel(root, scratch / "b", tools)
+    inspection = audit_wheel_archive(first, source_root=root)
+    if inspection != audit_wheel_archive(second, source_root=root):
+        _raise("logical_rebuild_mismatch")
+    return first, inspection
 
 
 def _path_or_user_marker_present(raw: bytes, source_root: Path) -> bool:
@@ -438,195 +413,31 @@ def _path_or_user_marker_present(raw: bytes, source_root: Path) -> bool:
     return _standalone_path_leak(raw)
 
 
-def _inspect_archive(wheel_path: Path, source_root: Path) -> _ArchiveInspection:
-    infos = ()
-    contents: dict[str, bytes] = {}
-    invalid_archive = False
-    try:
-        with zipfile.ZipFile(wheel_path, "r") as archive:
-            infos = tuple(archive.infolist())
-            for info in infos:
-                if not info.is_dir():
-                    contents[info.filename] = archive.read(info)
-    except (OSError, KeyError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
-        invalid_archive = True
-    if invalid_archive:
-        _raise("invalid_candidate_archive")
-
-    names = tuple(info.filename for info in infos)
-    if len(names) != len({name.casefold() for name in names}):
-        _raise("forbidden_archive_member")
-    package_members, share_members, expected_hashes = _expected_archive_members(source_root)
-    dist_roots: set[str] = set()
-    data_roots: set[str] = set()
-    violation = False
-    content_violation = False
-    logical_hashes: list[tuple[str, str]] = []
-    metadata_bytes = None
-
-    for info in infos:
-        name = info.filename
-        pure = PurePosixPath(name)
-        parts = pure.parts
-        directory_name = name.rstrip("/")
-        directory_parts = PurePosixPath(directory_name).parts
-        mode = info.external_attr >> 16
-        if (
-            not name
-            or "\\" in name
-            or pure.is_absolute()
-            or any(part in {"", ".", ".."} for part in parts)
-            or stat.S_ISLNK(mode)
-            or any(part.casefold() in _BANNED_COMPONENTS for part in parts)
-            or any(part.casefold() in {name.casefold() for name in _BANNED_NAMES} for part in parts)
-        ):
-            violation = True
-            continue
-
-        if info.is_dir():
-            if directory_name.startswith("traceveil/"):
-                if not any(member.startswith(directory_name + "/") for member in package_members):
-                    violation = True
-            elif directory_name.startswith("share/traceveil/"):
-                if not any(member.startswith(directory_name + "/") for member in share_members):
-                    violation = True
-            elif directory_parts and directory_parts[0].startswith("traceveil-") and directory_parts[0].endswith(".dist-info"):
-                dist_roots.add(directory_parts[0])
-                relative_dir = "/".join(directory_parts[1:])
-                if relative_dir not in {"", "licenses"}:
-                    violation = True
-            elif directory_parts and directory_parts[0].startswith("traceveil-") and directory_parts[0].endswith(".data"):
-                data_roots.add(directory_parts[0])
-                relative_dir = "/".join(directory_parts[1:])
-                allowed_data_dirs = {
-                    "", "data", "data/share", "data/share/traceveil",
-                    "data/share/traceveil/schemas", "data/share/traceveil/examples",
-                }
-                if relative_dir not in allowed_data_dirs:
-                    violation = True
-            else:
-                violation = True
-            continue
-
-        if name.startswith("traceveil/"):
-            if name not in package_members or _sha256(contents[name]) != expected_hashes.get(name):
-                violation = True
-        elif name.startswith("share/traceveil/"):
-            if name not in share_members or _sha256(contents[name]) != expected_hashes.get(name):
-                violation = True
-        else:
-            first = parts[0]
-            if first.startswith("traceveil-") and first.endswith(".dist-info"):
-                dist_roots.add(first)
-                relative = "/".join(parts[1:])
-                if relative not in _DIST_INFO_FILES and relative != "licenses/LICENSE":
-                    violation = True
-                if relative == "METADATA":
-                    metadata_bytes = contents[name]
-            elif first.startswith("traceveil-") and first.endswith(".data") and len(parts) >= 5:
-                data_roots.add(first)
-                if parts[1:4] != ("data", "share", "traceveil"):
-                    violation = True
-                relative = "/".join(parts[4:])
-                share_name = f"share/traceveil/{relative}"
-                if share_name not in share_members or _sha256(contents[name]) != expected_hashes.get(share_name):
-                    violation = True
-            else:
-                violation = True
-
-        raw = contents[name]
-        if _workspace_or_home_path_present(raw, source_root):
-            content_violation = True
-        digest_path = name
-        if digest_path.endswith(".dist-info/RECORD"):
-            continue
-        logical_hashes.append((name, _sha256(raw)))
-
-    if len(dist_roots) != 1 or len(data_roots) > 1:
-        violation = True
-    if violation:
-        _raise("forbidden_archive_member")
-    if content_violation:
-        _raise("user_path_in_candidate")
-    if metadata_bytes is None:
-        _raise("invalid_candidate_archive")
-
-    metadata = None
-    try:
-        metadata = metadata_bytes.decode("utf-8", errors="strict")
-    except UnicodeError:
-        pass
-    if metadata is None:
-        _raise("invalid_candidate_archive")
-    package_name = None
-    version = None
-    dependencies: list[str] = []
-    for line in metadata.splitlines():
-        if line.startswith("Name: "):
-            package_name = line[6:].strip()
-        elif line.startswith("Version: "):
-            version = line[9:].strip()
-        elif line.startswith("Requires-Dist: "):
-            dependencies.append(line[15:].strip())
-    if package_name != "traceveil" or not version:
-        _raise("invalid_candidate_metadata")
-    if dist_roots != {f"traceveil-{version}.dist-info"}:
-        _raise("invalid_candidate_metadata")
-    expected_data_root = f"traceveil-{version}.data"
-    if share_members and data_roots != {expected_data_root}:
-        _raise("candidate_member_missing")
-    if data_roots and data_roots != {expected_data_root}:
-        _raise("invalid_candidate_metadata")
-    expected_data_archive_members = {
-        f"{expected_data_root}/data/{member}" for member in share_members
-    }
-    if expected_data_archive_members - set(names):
-        _raise("candidate_member_missing")
-
-    allowed_set = set(package_members) | {
-        name for name in names
-        if name.startswith("traceveil-") and (
-            name.endswith(".dist-info/METADATA")
-            or name.endswith(".dist-info/WHEEL")
-            or name.endswith(".dist-info/RECORD")
-            or name.endswith(".dist-info/entry_points.txt")
-            or name.endswith(".dist-info/top_level.txt")
-            or name.endswith(".dist-info/licenses/LICENSE")
-            or ".data/data/share/traceveil/" in name
-        )
-    }
-    allowed_data_members = expected_data_archive_members
-    allowed_set |= allowed_data_members
-    missing = allowed_set - set(names)
-    if missing:
-        _raise("candidate_member_missing")
-    if len(names) > _MAX_REPORTED_MEMBERS:
-        _raise("candidate_member_limit_exceeded")
-
-    return _ArchiveInspection(
-        members=tuple(sorted(names)),
-        package_name=package_name,
-        version=version,
-        runtime_dependencies=tuple(sorted(set(dependencies))),
-        logical_hashes=tuple(sorted(logical_hashes)),
-    )
-
-
 def audit_wheel_archive(wheel_path: str | Path, *, source_root: str | Path) -> _ArchiveInspection:
-    """Inspect archive members, local-path leakage, and the built-in input allowlist.
-
-    This pure archive boundary is exposed for unit tests to inject forbidden
-    members without publishing or installing an altered candidate.
-    """
+    """Check the distribution and additionally match its contents to the checkout."""
     root = _resolve_root(source_root)
-    candidate = None
-    try:
-        candidate = Path(wheel_path).resolve(strict=True)
-    except (OSError, RuntimeError, TypeError):
-        pass
-    if candidate is None or not candidate.is_file():
-        _raise("candidate_archive_read_error")
-    return _inspect_archive(candidate, root)
+    inventory, contents = _standalone_inspection(_candidate_path(wheel_path), verify_record=True)
+    if inventory["blocking_reasons"]:
+        _raise(inventory["blocking_reasons"][0])
+    package = inventory["package"]
+    version = package["version"]
+    hashes = {entry["path"]: entry["sha256"] for entry in inventory["wheel_member_hashes"]}
+    inputs = {path.relative_to(root).as_posix() for path in _source_input_paths(root)}
+    for source, member in _wheel_sources(version).items():
+        if source not in inputs:
+            _raise("package_source_invalid")
+        if _sha256((root / source).read_bytes()) != hashes[member]:
+            _raise("forbidden_archive_member")
+    root_bytes = str(root).encode("utf-8")
+    if any(root_bytes in raw or root_bytes.replace(b"\\", b"/") in raw for raw in contents.values()):
+        _raise("user_path_in_candidate")
+    return _ArchiveInspection(
+        members=tuple(inventory["wheel_members"]),
+        package_name=package["name"],
+        version=version,
+        runtime_dependencies=tuple(inventory["runtime_dependencies"]),
+        logical_hashes=tuple((name, sha) for name, sha in hashes.items() if not name.endswith(".dist-info/RECORD")),
+    )
 
 
 def _candidate_path(value: str | Path) -> Path:
@@ -703,19 +514,21 @@ def _read_candidate_archive(candidate: Path) -> tuple[tuple[zipfile.ZipInfo, ...
     return infos, contents
 
 
+def _metadata_headers(raw: bytes) -> Message | None:
+    # Decode UTF-8 first so non-ASCII headers are strings, never email.header.Header objects.
+    try:
+        return HeaderParser().parsestr(raw.decode("utf-8"))
+    except ValueError:
+        return None
+
+
 def _archive_metadata(
     contents: dict[str, bytes], *, require_traceveil: bool = True
 ) -> tuple[str, str, tuple[str, ...], str]:
     metadata_names = [name for name in contents if name.endswith(".dist-info/METADATA")]
     if len(metadata_names) != 1:
         _raise("invalid_candidate_metadata")
-    raw = contents[metadata_names[0]]
-    metadata = None
-    try:
-        raw.decode("utf-8", errors="strict")
-        metadata = BytesParser().parsebytes(raw)
-    except (UnicodeError, ValueError):
-        pass
+    metadata = _metadata_headers(contents[metadata_names[0]])
     if metadata is None:
         _raise("invalid_candidate_metadata")
     names = metadata.get_all("Name", [])
@@ -738,15 +551,16 @@ def _archive_metadata(
     return package_name, version, dependencies, root
 
 
-def _allowed_archive_files(version: str) -> set[str]:
-    allowed = {"traceveil/" + name for name in _PACKAGE_PYTHON_FILES}
-    allowed.update("traceveil/v2/data/" + name for name in _EXPECTED_SYNTHETIC_DATA)
-    dist = f"traceveil-{version}.dist-info/"
-    allowed.update(dist + name for name in _DIST_INFO_FILES)
-    allowed.add(dist + "licenses/LICENSE")
+def _wheel_sources(version: str) -> dict[str, str]:
+    """Map each source copied verbatim to its required wheel member."""
+    members = {f"src/traceveil/{name}": f"traceveil/{name}" for name in _PACKAGE_PYTHON_FILES}
+    members.update({f"src/traceveil/v2/data/{name}": f"traceveil/v2/data/{name}" for name in _EXPECTED_SYNTHETIC_DATA})
+    members["LICENSE"] = f"traceveil-{version}.dist-info/licenses/LICENSE"
     for directory, files in (("schemas", _EXPECTED_SCHEMA_FILES), ("examples", _EXPECTED_EXAMPLE_FILES)):
-        allowed.update(f"traceveil-{version}.data/data/share/traceveil/{directory}/{name}" for name in files)
-    return allowed
+        for name in files:
+            source = f"{directory}/{name}"
+            members[source] = f"traceveil-{version}.data/data/share/traceveil/{source}"
+    return members
 
 
 def _verify_record(contents: dict[str, bytes], dist_root: str) -> None:
@@ -776,86 +590,80 @@ def _verify_record(contents: dict[str, bytes], dist_root: str) -> None:
         _raise("invalid_candidate_record")
 
 
+def _wheel_tags_match(filename: str, version: str, declared: list[str]) -> bool:
+    prefix = f"traceveil-{version}-"
+    if not filename.startswith(prefix) or not filename.endswith(".whl"):
+        return False
+    components = filename[len(prefix):-4].split("-")
+    if len(components) == 4 and re.fullmatch(r"[0-9][A-Za-z0-9_.]*", components[0]):
+        components = components[1:]
+    if len(components) != 3 or len(declared) != len(set(declared)):
+        return False
+    # A compressed filename such as py2.py3-none-any requires both WHEEL tags.
+    alternatives = [component.split(".") for component in components]
+    if any(not re.fullmatch(r"[A-Za-z0-9_]+", part) for parts in alternatives for part in parts):
+        return False
+    return {"-".join(parts) for parts in product(*alternatives)} == set(declared)
+
+
+def _wheel_issues(candidate: Path, contents: dict[str, bytes], dist: str, version: str) -> list[str]:
+    headers = _metadata_headers(contents.get(dist + "/WHEEL", b""))
+    if (
+        headers is None
+        or headers.get_all("Wheel-Version", []) != ["1.0"]
+        or headers.get_all("Root-Is-Purelib", []) != ["true"]
+        or not headers.get_all("Tag", [])
+    ):
+        return ["invalid_candidate_archive"]
+    if not _wheel_tags_match(candidate.name, version, headers.get_all("Tag")):
+        return ["invalid_candidate_metadata"]
+    return []
+
+
 def _standalone_inspection(
     candidate: Path, *, verify_record: bool, require_traceveil: bool = True
 ) -> tuple[dict[str, object], dict[str, bytes]]:
     infos, contents = _read_candidate_archive(candidate)
     names = tuple(sorted(info.filename for info in infos))
+    if verify_record and any(_forbidden_member_name(name) for name in names):
+        _raise("forbidden_archive_member")
     package, version, dependencies, dist = _archive_metadata(contents, require_traceveil=require_traceveil)
-    allowed = _allowed_archive_files(version)
+    sources = _wheel_sources(version)
+    expected_dist = f"traceveil-{version}.dist-info"
+    required_metadata = {expected_dist + "/" + name for name in _DIST_INFO_FILES} | {sources["LICENSE"]}
+    allowed = set(sources.values()) | required_metadata | {expected_dist + "/top_level.txt"}
     allowed_dirs = {str(parent) + "/" for name in allowed for parent in PurePosixPath(name).parents if str(parent) != "."}
     forbidden = tuple(name for name in names if _forbidden_member_name(name) or (name not in allowed and name not in allowed_dirs))
-    has_v2 = any(name.startswith("traceveil/v2/") and name in contents for name in names)
-    expected_python = {"traceveil/" + name for name in _PACKAGE_PYTHON_FILES}
-    missing_modules = sorted(expected_python - set(contents))
-    expected_builtin_data = {"traceveil/v2/data/" + name for name in _EXPECTED_SYNTHETIC_DATA}
-    expected_share_data = {
-        f"traceveil-{version}.data/data/share/traceveil/schemas/{name}"
-        for name in _EXPECTED_SCHEMA_FILES
-    } | {
-        f"traceveil-{version}.data/data/share/traceveil/examples/{name}"
-        for name in _EXPECTED_EXAMPLE_FILES
-    }
-    missing_builtin_data = expected_builtin_data - set(contents)
-    missing_share_data = expected_share_data - set(contents)
-    missing_data = sorted(missing_builtin_data | missing_share_data)
+    has_v2 = any(name.startswith("traceveil/v2/") for name in contents)
+    missing = set(sources.values()) - required_metadata - contents.keys()
+    missing_modules = sorted(name for name in missing if name.endswith(".py"))
+    missing_data = sorted(missing.difference(missing_modules))
     reasons: list[str] = []
     if forbidden:
         reasons.append("forbidden_archive_member")
     if package != "traceveil":
         reasons.append("candidate_package_mismatch")
+    if dependencies:
+        reasons.append("unexpected_runtime_dependency")
     if len(names) != len({name.casefold() for name in names}):
         reasons.append("forbidden_archive_member")
     if not has_v2:
         reasons.append("legacy_package_missing_v2")
-    elif missing_builtin_data or missing_share_data:
+    elif missing_data:
         reasons.append("candidate_data_missing")
     if has_v2 and missing_modules:
         reasons.append("candidate_member_missing")
     if any(_standalone_path_leak(raw) for raw in contents.values()):
         reasons.append("user_path_in_candidate")
-    required_metadata = {dist + "/WHEEL", dist + "/RECORD", dist + "/entry_points.txt"}
-    if required_metadata - set(contents):
+    if not required_metadata <= contents.keys():
         reasons.append("invalid_candidate_archive")
-    wheel_metadata = contents.get(dist + "/WHEEL", b"")
-    wheel_headers = None
-    try:
-        wheel_metadata.decode("utf-8", errors="strict")
-        wheel_headers = BytesParser().parsebytes(wheel_metadata)
-    except (UnicodeError, ValueError):
-        pass
-    if (
-        wheel_headers is None
-        or wheel_headers.get_all("Wheel-Version", []) != ["1.0"]
-        or wheel_headers.get_all("Root-Is-Purelib", []) != ["true"]
-        or not wheel_headers.get_all("Tag", [])
+    elif not re.fullmatch(
+        rb"\s*\[console_scripts\]\s*\n\s*traceveil\s*=\s*traceveil\.cli:main\s*",
+        contents[dist + "/entry_points.txt"],
     ):
-        if "invalid_candidate_archive" not in reasons:
-            reasons.append("invalid_candidate_archive")
-    if package == "traceveil":
-        prefix = f"traceveil-{version}-"
-        suffix = candidate.name[len(prefix):] if candidate.name.startswith(prefix) else ""
-        components = suffix[:-4].split("-") if suffix.endswith(".whl") else []
-        if len(components) == 4 and re.fullmatch(r"[0-9][A-Za-z0-9_.]*", components[0]):
-            components = components[1:]
-        valid_components = len(components) == 3 and all(
-            all(re.fullmatch(r"[A-Za-z0-9_]+", part) for part in component.split("."))
-            for component in components
-        )
-        declared_tags = wheel_headers.get_all("Tag", []) if wheel_headers is not None else []
-        valid_declared_tags = bool(declared_tags) and len(declared_tags) == len(set(declared_tags)) and all(
-            len(tag.split("-")) == 3
-            and all(re.fullmatch(r"[A-Za-z0-9_]+", part) for part in tag.split("-"))
-            for tag in declared_tags
-        )
-        filename_tags = {
-            f"{python_tag}-{abi_tag}-{platform_tag}"
-            for python_tag in (components[0].split(".") if valid_components else ())
-            for abi_tag in (components[1].split(".") if valid_components else ())
-            for platform_tag in (components[2].split(".") if valid_components else ())
-        }
-        if not valid_components or not valid_declared_tags or filename_tags != set(declared_tags):
-            reasons.append("invalid_candidate_metadata")
+        reasons.append("invalid_candidate_entry_point")
+    if package == "traceveil" and "invalid_candidate_archive" not in reasons:
+        reasons.extend(_wheel_issues(candidate, contents, dist, version))
     inventory = {
         "format": "traceveil-wheel-inventory-v1",
         "package": {"name": package, "version": version},
@@ -897,41 +705,17 @@ def _strict_manifest(path: str | Path) -> dict[str, object]:
     result = None
     try:
         result = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=pairs, parse_constant=nonfinite)
-    except (OSError, ValueError, TypeError, UnicodeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         pass
     if type(result) is not dict:
         _raise("invalid_candidate_manifest")
     return result
 
 
-def _check_manifest(manifest: dict[str, object], candidate: Path, inventory: dict[str, object]) -> None:
-    required = {
-        "format", "version", "package", "development_stage", "candidate_filename", "candidate_sha256",
-        "source_manifest_sha256", "source_files", "runtime_dependencies", "wheel_members", "wheel_member_hashes", "build_tools",
-    }
-    optional = {
-        "logical_rebuild_differences", "installed_from_isolated_environment", "successful_smoke_steps",
-    }
-    if (
-        not required <= set(manifest)
-        or not set(manifest) <= required | optional
-        or manifest.get("format") != _MANIFEST_FORMAT
-        or type(manifest.get("version")) is not int or manifest["version"] != 1
-        or manifest.get("development_stage") != "v2.1-dev"
-    ):
-        _raise("invalid_candidate_manifest")
-    if manifest.get("candidate_sha256") != inventory["candidate_sha256"]:
-        _raise("candidate_sha256_mismatch")
-    for key in ("package", "runtime_dependencies", "wheel_members", "wheel_member_hashes"):
-        if manifest[key] != inventory[key]:
-            _raise("candidate_manifest_mismatch")
-    if manifest["candidate_filename"] != candidate.name:
-        _raise("candidate_manifest_mismatch")
-    source_files = manifest["source_files"]
-    source_names: list[str] = []
-    lines: list[str] = []
+def _check_manifest_sources(source_files: object, digest: object, inventory: dict[str, object]) -> None:
     if type(source_files) is not list or not source_files:
         _raise("invalid_candidate_manifest")
+    entries = []
     for entry in source_files:
         if (
             type(entry) is not dict or set(entry) != {"path", "sha256"}
@@ -942,48 +726,65 @@ def _check_manifest(manifest: dict[str, object], candidate: Path, inventory: dic
         name = entry["path"]
         if not (name in {"pyproject.toml", "README.md", "LICENSE"} or name.startswith(("src/traceveil/", "schemas/", "examples/"))):
             _raise("invalid_candidate_manifest")
-        source_names.append(name)
-        lines.append(f"{name}\0{entry['sha256']}\n")
-    if source_names != sorted(set(source_names)) or _sha256("".join(lines).encode("utf-8")) != manifest["source_manifest_sha256"]:
+        entries.append(SourceFileDigest(name, entry["sha256"]))
+    sources = _wheel_sources(inventory["package"]["version"])
+    expected_paths = sorted({*sources, "pyproject.toml", "README.md"})
+    if [entry.path for entry in entries] != expected_paths or _source_digest(entries) != digest:
         _raise("candidate_manifest_mismatch")
     member_hashes = {row["path"]: row["sha256"] for row in inventory["wheel_member_hashes"]}
-    source_hashes = {row["path"]: row["sha256"] for row in source_files}
-    expected_sources = {"pyproject.toml", "README.md", "LICENSE"}
-    for member, digest in member_hashes.items():
-        source_name = None
-        if member.startswith("traceveil/"):
-            source_name = "src/" + member
-        for directory in ("schemas", "examples"):
-            prefix = f"traceveil-{inventory['package']['version']}.data/data/share/traceveil/{directory}/"
-            if member.startswith(prefix):
-                source_name = directory + "/" + member.removeprefix(prefix)
-        if source_name is not None:
-            expected_sources.add(source_name)
-            if source_hashes.get(source_name) != digest:
-                _raise("candidate_manifest_mismatch")
-    if set(source_names) != expected_sources:
-        _raise("candidate_manifest_mismatch")
-    license_member = f"traceveil-{inventory['package']['version']}.dist-info/licenses/LICENSE"
-    if license_member in member_hashes and source_hashes["LICENSE"] != member_hashes[license_member]:
-        _raise("candidate_manifest_mismatch")
-    tools = manifest["build_tools"]
+    for entry in entries:
+        member = sources.get(entry.path)
+        if member and member_hashes.get(member) != entry.sha256:
+            _raise("candidate_manifest_mismatch")
+
+
+def _check_build_tools(tools: object) -> None:
     if type(tools) is not dict or set(tools) != {"python", "setuptools", "builder", "platform"}:
         _raise("invalid_candidate_manifest")
-    builder = tools.get("builder")
-    platform_data = tools.get("platform")
+    builder = tools["builder"]
+    if type(builder) is not dict or set(builder) != {"name", "version"} or builder["name"] not in ("build", "pip"):
+        _raise("invalid_candidate_manifest")
+    for version in (tools["python"], tools["setuptools"], builder["version"]):
+        if type(version) is not str or not _SAFE_VERSION_RE.fullmatch(version):
+            _raise("invalid_candidate_manifest")
+    platform_data = tools["platform"]
+    if type(platform_data) is not dict or set(platform_data) != {"system", "release", "machine"}:
+        _raise("invalid_candidate_manifest")
+    for value in platform_data.values():
+        if type(value) is not str or not re.fullmatch(r"[A-Za-z0-9.!+_-]{1,96}", value):
+            _raise("invalid_candidate_manifest")
+
+
+def _check_manifest(manifest: dict[str, object], candidate: Path, inventory: dict[str, object]) -> None:
+    required = {
+        "format", "version", "package", "development_stage", "candidate_filename", "candidate_sha256",
+        "source_manifest_sha256", "source_files", "runtime_dependencies", "wheel_members", "wheel_member_hashes", "build_tools",
+    }
+    optional = {"logical_rebuild_differences", "installed_from_isolated_environment", "successful_smoke_steps"}
     if (
-        type(tools.get("python")) is not str or _SAFE_VERSION_RE.fullmatch(tools["python"]) is None
-        or type(tools.get("setuptools")) is not str or _SAFE_VERSION_RE.fullmatch(tools["setuptools"]) is None
-        or type(builder) is not dict or set(builder) != {"name", "version"}
-        or builder.get("name") not in {"build", "pip"}
-        or type(builder.get("version")) is not str or _SAFE_VERSION_RE.fullmatch(builder["version"]) is None
-        or type(platform_data) is not dict or set(platform_data) != {"system", "release", "machine"}
-        or any(type(platform_data.get(key)) is not str or not platform_data[key]
-               or re.fullmatch(r"[A-Za-z0-9.!+_-]{1,96}", platform_data[key]) is None
-               for key in ("system", "release", "machine"))
+        not required <= manifest.keys() <= required | optional
+        or manifest["format"] != _MANIFEST_FORMAT
+        or type(manifest["version"]) is not int or manifest["version"] != 1
+        or manifest["development_stage"] != "v2.1-dev"
     ):
         _raise("invalid_candidate_manifest")
-    if _standalone_path_leak(json.dumps(manifest, ensure_ascii=False).encode("utf-8")):
+    if manifest["candidate_sha256"] != inventory["candidate_sha256"]:
+        _raise("candidate_sha256_mismatch")
+    for key in ("package", "runtime_dependencies", "wheel_members", "wheel_member_hashes"):
+        if manifest[key] != inventory[key]:
+            _raise("candidate_manifest_mismatch")
+    if manifest["candidate_filename"] != candidate.name:
+        _raise("candidate_manifest_mismatch")
+    _check_manifest_sources(manifest["source_files"], manifest["source_manifest_sha256"], inventory)
+    _check_build_tools(manifest["build_tools"])
+    encoded = None
+    try:
+        encoded = json.dumps(manifest, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError):
+        pass
+    if encoded is None:
+        _raise("invalid_candidate_manifest")
+    if _standalone_path_leak(encoded):
         _raise("user_path_in_candidate")
     if "logical_rebuild_differences" in manifest:
         differences = manifest["logical_rebuild_differences"]
@@ -1131,7 +932,7 @@ def _install_venv_gui_blocker(
         _raise("candidate_environment_failed")
 
 
-def _report_pass_report(result: subprocess.CompletedProcess[bytes] | None, *, mode: str, root: Path) -> bool:
+def _is_passing_report(result: subprocess.CompletedProcess[bytes] | None, *, mode: str, root: Path) -> bool:
     if result is None or result.returncode != 0 or not _private_process_output(result, root):
         return False
     parsed = _decode_json(result)
@@ -1161,14 +962,30 @@ def _scan_installation(python: Path, runtime: Path, environment: dict[str, str],
         [str(python), "-m", "traceveil", "scan", str(clean), "--kind", "request-jsonl"],
         cwd=runtime, environment=environment,
     )
-    if not _report_pass_report(scan, mode="scan", root=root):
+    if not _is_passing_report(scan, mode="scan", root=root):
         _raise("candidate_scan_failed")
 
 
-def _installed_candidate_smoke(candidate: Path, version: str) -> tuple[str, ...]:
-    """Install only this wheel in a fresh venv and exercise all four commands."""
+def _check_installed_bench(console: Path, runtime: Path, env: dict[str, str], root: Path) -> None:
+    # Only the checkout audit needs the repository's full quality gates. A
+    # detached wheel verifier remains a single standard-library Python file.
+    from tools.bench_quality import dev_bench_failure_reasons
+
+    result = _run([str(console), "bench", "--suite", "dev"], cwd=runtime, environment=env)
+    if (
+        result is None or result.returncode != 0 or not _private_process_output(result, root)
+        or dev_bench_failure_reasons(_decode_json(result))
+    ):
+        _raise("candidate_dev_bench_failed")
+
+
+def _installed_candidate_smoke(
+    candidate: Path, version: str, *, source_root: Path | None = None,
+) -> tuple[str, ...]:
+    """A detached verification and a local rebuild use the same isolated CLI checks."""
     with tempfile.TemporaryDirectory(prefix="traceveil-candidate-install-") as temporary:
         scratch = Path(temporary).resolve()
+        root = source_root or scratch
         environment = scratch / "venv"
         failed = False
         try:
@@ -1182,9 +999,9 @@ def _installed_candidate_smoke(candidate: Path, version: str) -> tuple[str, ...]
             _raise("candidate_environment_failed")
         runtime = scratch / "runtime"
         runtime.mkdir()
-        env = _base_environment(isolated=True)
+        env = build_environment(isolated=True)
         install = _run(
-            [str(python), "-m", "pip", "install", "--no-index", "--no-deps", "--no-cache-dir",
+            [str(python), "-I", "-m", "pip", "--isolated", "install", "--no-index", "--no-deps", "--no-cache-dir",
              "--disable-pip-version-check", str(candidate)],
             cwd=runtime, environment=env,
         )
@@ -1193,33 +1010,42 @@ def _installed_candidate_smoke(candidate: Path, version: str) -> tuple[str, ...]
         _install_venv_gui_blocker(python, environment, runtime, env)
         probe = _run(
             [str(python), "-I", "-c",
-             "import pathlib,sysconfig,json,traceveil,traceveil.v2; "
+             "import importlib.resources as resources, pathlib,sys,sysconfig,json,traceveil,traceveil.v2; "
+             "data=resources.files('traceveil.v2').joinpath('data'); "
+             "present=all(data.joinpath(*n.split('/')).is_file() for n in sys.argv[1:]); "
              "roots=[pathlib.Path(sysconfig.get_path(k)).resolve() for k in ('purelib','platlib')]; "
              "files=[pathlib.Path(m.__file__).resolve() for m in (traceveil,traceveil.v2)]; "
              "print(json.dumps({'installed':all(any(p.is_relative_to(r) for r in roots) for p in files),"
-             "'v2_dir':str(files[1].parent)}))"],
+             "'resources':present,'v2_dir':str(files[1].parent)}))", *sorted(_EXPECTED_SYNTHETIC_DATA)],
             cwd=runtime, environment=env,
         )
         data = _decode_json(probe)
-        if not isinstance(data, dict) or data.get("installed") is not True:
+        if not isinstance(data, dict) or data.get("installed") is not True or data.get("resources") is not True:
             _raise("candidate_import_failed")
         module_dir = Path(data.get("v2_dir", "")).resolve()
-        if not module_dir.is_relative_to(environment.resolve()):
+        if not module_dir.is_relative_to(environment.resolve()) or (
+            source_root is not None and module_dir.is_relative_to(source_root)
+        ):
             _raise("candidate_import_failed")
         smoke: list[str] = ["headless-tkinter-blocked"]
-        result = _run([str(python), "-m", "traceveil", "--version"], cwd=runtime, environment=env)
-        if (
-            result is None or result.returncode != 0 or not _private_process_output(result, scratch)
-            or result.stdout.strip() != f"traceveil {version}".encode("utf-8")
-        ):
-            _raise("candidate_version_failed")
-        smoke.append("--version")
+        console = python.with_name("traceveil.exe" if os.name == "nt" else "traceveil")
+        for name, command in (("--version", [str(python), "-m", "traceveil"]), ("console-script", [str(console)])):
+            result = _run([*command, "--version"], cwd=runtime, environment=env)
+            if (
+                result is None or result.returncode != 0 or not _private_process_output(result, root)
+                or result.stdout.strip() != f"traceveil {version}".encode("utf-8")
+            ):
+                _raise("candidate_version_failed" if name == "--version" else "candidate_console_script_failed")
+            smoke.append(name)
         result = _run([str(python), "-m", "traceveil", "demo", "--json"], cwd=runtime, environment=env)
         demo = _decode_json(result)
-        if result is None or result.returncode != 0 or not _private_process_output(result, scratch) or not isinstance(demo, dict) or demo.get("status") != "PASS":
+        if result is None or result.returncode != 0 or not _private_process_output(result, root) or not isinstance(demo, dict) or demo.get("status") != "PASS":
+            _raise("candidate_demo_failed")
+        human = _run([str(python), "-m", "traceveil", "demo"], cwd=runtime, environment=env)
+        if human is None or human.returncode or not _private_process_output(human, root):
             _raise("candidate_demo_failed")
         smoke.append("demo")
-        _scan_installation(python, runtime, env, scratch)
+        _scan_installation(python, runtime, env, root)
         smoke.append("scan")
         gateway = module_dir / "data/case504/gateway.jsonl"
         app = module_dir / "data/case504/app.jsonl"
@@ -1229,18 +1055,103 @@ def _installed_candidate_smoke(candidate: Path, version: str) -> tuple[str, ...]
             [str(python), "-m", "traceveil", "prepare", *common, "--format", "markdown", "--out", str(prepared)],
             cwd=runtime, environment=env,
         )
-        if not _report_pass_report(result, mode="prepare", root=scratch) or not prepared.is_file():
+        if not _is_passing_report(result, mode="prepare", root=root) or not prepared.is_file():
             _raise("candidate_prepare_failed")
-        if any(marker in prepared.read_bytes() for marker in _RAW_VALUE_SENTINELS):
+        payload = _read_smoke_output(prepared)
+        if not payload or any(marker in payload for marker in _RAW_VALUE_SENTINELS):
             _raise("candidate_prepare_failed")
         smoke.append("prepare")
         result = _run(
             [str(python), "-m", "traceveil", "audit", *common, "--candidate", str(prepared)],
             cwd=runtime, environment=env,
         )
-        if not _report_pass_report(result, mode="audit", root=scratch):
+        if not _is_passing_report(result, mode="audit", root=root):
             _raise("candidate_audit_failed")
         smoke.append("audit")
+        if source_root is not None:
+            _check_installed_bench(console, runtime, env, source_root)
+            smoke.append("bench-dev")
+            smoke.extend(_check_negative_cases(python, runtime, env, source_root, gateway, app, prepared))
+    return tuple(smoke)
+
+
+def _read_smoke_output(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _check_negative_cases(
+    python: Path, runtime: Path, env: dict[str, str], root: Path, gateway: Path, app: Path, prepared: Path,
+) -> tuple[str, ...]:
+    smoke: list[str] = []
+    prepare_args = [str(python), "-m", "traceveil", "prepare", "--source", str(gateway),
+                    "--source", str(app), "--kind", "request-jsonl", "--format", "markdown"]
+    unknown_candidate = runtime / "unknown-third-party.txt"
+    unknown_setup_failed = False
+    try:
+        unknown_candidate.write_bytes(b"Locally synthesized third-party report text.\n")
+    except OSError:
+        unknown_setup_failed = True
+    if unknown_setup_failed:
+        _raise("candidate_smoke_setup_failed")
+    unknown = _run(
+        [
+            str(python), "-m", "traceveil", "audit",
+            "--source", str(gateway), "--source", str(app),
+            "--kind", "request-jsonl", "--candidate", str(unknown_candidate),
+        ],
+        cwd=runtime,
+        environment=env,
+    )
+    unknown_report = _decode_json(unknown)
+    if (
+        unknown is None or unknown.returncode != 3 or not _private_process_output(unknown, root)
+        or not isinstance(unknown_report, dict) or unknown_report.get("exit_code") != 3
+    ):
+        _raise("candidate_review_smoke_failed")
+    smoke.append("unknown-candidate-review")
+
+    missing_source = runtime / "PRIVATE_PACKAGE_AUDIT_MISSING_SOURCE.jsonl"
+    missing = _run(
+        [
+            str(python), "-m", "traceveil", "audit",
+            "--source", str(missing_source), "--kind", "request-jsonl",
+            "--candidate", str(prepared),
+        ],
+        cwd=runtime,
+        environment=env,
+    )
+    missing_data = _decode_json(missing)
+    if (
+        missing is None or missing.returncode != 2 or not _private_process_output(missing, root)
+        or not isinstance(missing_data, dict)
+        or missing_data.get("error", {}).get("code") != "source_read_error"
+    ):
+        _raise("candidate_error_smoke_failed")
+    smoke.append("missing-source-error")
+
+    preserved_target = runtime / "existing-candidate.share"
+    original_existing_bytes = b"KEEP_EXISTING_PACKAGE_AUDIT_OUTPUT\r\n\x00"
+    existing_setup_failed = False
+    try:
+        preserved_target.write_bytes(original_existing_bytes)
+    except OSError:
+        existing_setup_failed = True
+    if existing_setup_failed:
+        _raise("candidate_smoke_setup_failed")
+    overwrite = _run([*prepare_args, "--out", str(preserved_target)], cwd=runtime, environment=env)
+    overwrite_data = _decode_json(overwrite)
+    existing_output_preserved = _read_smoke_output(preserved_target) == original_existing_bytes
+    if (
+        overwrite is None or overwrite.returncode != 2 or not _private_process_output(overwrite, root)
+        or not isinstance(overwrite_data, dict)
+        or overwrite_data.get("error", {}).get("code") != "output_exists"
+        or not existing_output_preserved
+    ):
+        _raise("candidate_no_overwrite_smoke_failed")
+    smoke.append("existing-output-preserved")
     return tuple(smoke)
 
 
@@ -1272,20 +1183,11 @@ def build_wheel_candidate(
         scratch = Path(temporary).resolve()
         if scratch == root or scratch.is_relative_to(root):
             _raise("package_temp_inside_source")
-        copies: list[Path] = []
-        for label in ("a", "b"):
-            build_root = scratch / ("source-" + label)
-            build_root.mkdir()
-            _copy_build_inputs(root, build_root)
-            copies.append(_build_wheel(build_root, scratch / ("wheel-" + label), build_tools=tools))
-        first = audit_wheel_archive(copies[0], source_root=root)
-        second = audit_wheel_archive(copies[1], source_root=root)
-        if first.logical_hashes != second.logical_hashes or first.runtime_dependencies != second.runtime_dependencies:
-            _raise("logical_rebuild_mismatch")
+        candidate, first = _verified_rebuild(root, scratch, tools)
         files_after, digest_after = _source_manifest(root, _source_input_paths(root))
         if source_files != files_after or source_digest != digest_after:
             _raise("package_source_changed")
-        verified = verify_wheel_candidate(copies[0], install_smoke=install_smoke)
+        verified = verify_wheel_candidate(candidate, install_smoke=install_smoke)
         if _artifact_state(root) != artifacts_before:
             _raise("source_tree_build_artifact_created")
         manifest = {
@@ -1293,7 +1195,7 @@ def build_wheel_candidate(
             "version": 1,
             "package": {"name": first.package_name, "version": first.version},
             "development_stage": "v2.1-dev",
-            "candidate_filename": copies[0].name,
+            "candidate_filename": candidate.name,
             "candidate_sha256": verified["candidate_sha256"],
             "source_manifest_sha256": source_digest,
             "source_files": [entry.to_public_dict() for entry in source_files],
@@ -1305,8 +1207,8 @@ def build_wheel_candidate(
             "installed_from_isolated_environment": verified["installed_from_isolated_environment"],
             "successful_smoke_steps": verified["successful_smoke_steps"],
         }
-        _check_manifest(manifest, copies[0], verified)
-        wheel_target = output / copies[0].name
+        _check_manifest(manifest, candidate, verified)
+        wheel_target = output / candidate.name
         manifest_target = output / "candidate_manifest.json"
         if wheel_target.exists() or manifest_target.exists():
             _raise("candidate_output_exists")
@@ -1316,7 +1218,7 @@ def build_wheel_candidate(
             output.mkdir(parents=True, exist_ok=True)
             with wheel_target.open("xb") as stream:
                 written.append(wheel_target)
-                stream.write(copies[0].read_bytes())
+                stream.write(candidate.read_bytes())
             with manifest_target.open("x", encoding="utf-8", newline="\n") as stream:
                 written.append(manifest_target)
                 json.dump(manifest, stream, ensure_ascii=True, indent=2, allow_nan=False)
@@ -1342,251 +1244,34 @@ def run_package_audit(project_root: str | Path) -> PackageAuditReport:
     root = _resolve_root(project_root)
     source_artifacts_before = _artifact_state(root)
     tools = _detect_build_tools()
-    source_paths = _source_input_paths(root)
-    source_files, source_digest = _source_manifest(root, source_paths)
-    smoke: list[str] = []
-    candidate_digest = ""
-    members: tuple[str, ...] = ()
-    dependencies: tuple[str, ...] = ()
-    logical_differences: tuple[str, ...] = ()
-    installed_ok = False
-    existing_output_preserved = False
-    package_version = ""
-
+    source_files, source_digest = _source_manifest(root, _source_input_paths(root))
     with tempfile.TemporaryDirectory(prefix="traceveil-package-audit-") as temporary:
-        scratch = Path(temporary).resolve()
-        if scratch == root or scratch.is_relative_to(root):
-            _raise("package_temp_inside_source")
-        build_a = scratch / "build-a"
-        build_b = scratch / "build-b"
-        build_a.mkdir()
-        build_b.mkdir()
-        _copy_build_inputs(root, build_a)
-        _copy_build_inputs(root, build_b)
+        candidate, inspection = _verified_rebuild(root, Path(temporary).resolve(), tools)
+        candidate_digest = _sha256(candidate.read_bytes())
+        steps = _installed_candidate_smoke(candidate, inspection.version, source_root=root)
 
-        wheel_a = _build_wheel(build_a, scratch / "wheel-a", build_tools=tools)
-        wheel_b = _build_wheel(build_b, scratch / "wheel-b", build_tools=tools)
-        inspected_a = audit_wheel_archive(wheel_a, source_root=root)
-        inspected_b = audit_wheel_archive(wheel_b, source_root=root)
-        if inspected_a.runtime_dependencies != inspected_b.runtime_dependencies:
-            _raise("logical_rebuild_mismatch")
-        if inspected_a.logical_hashes != inspected_b.logical_hashes:
-            a_map = dict(inspected_a.logical_hashes)
-            b_map = dict(inspected_b.logical_hashes)
-            logical_differences = tuple(sorted(
-                name for name in set(a_map) | set(b_map) if a_map.get(name) != b_map.get(name)
-            ))
-            _raise("logical_rebuild_mismatch")
-        members = inspected_a.members
-        dependencies = inspected_a.runtime_dependencies
-        if inspected_a.package_name != "traceveil" or inspected_a.version != inspected_b.version:
-            _raise("logical_rebuild_mismatch")
-        package_version = inspected_a.version
-        wheel_bytes = None
-        try:
-            wheel_bytes = wheel_a.read_bytes()
-        except OSError:
-            pass
-        if wheel_bytes is None:
-            _raise("candidate_archive_read_error")
-        candidate_digest = _sha256(wheel_bytes)
-
-        environment = scratch / "venv"
-        environment_failed = False
-        try:
-            venv.EnvBuilder(with_pip=True, clear=True).create(environment)
-        except (OSError, subprocess.SubprocessError):
-            environment_failed = True
-        if environment_failed:
-            _raise("candidate_environment_failed")
-        python = _venv_python(environment)
-        if not python.is_file():
-            _raise("candidate_environment_failed")
-
-        runtime = scratch / "runtime"
-        runtime.mkdir()
-        environment_vars = _base_environment(isolated=True)
-        install = _run(
-            [
-                str(python), "-m", "pip", "install", "--no-index", "--no-deps",
-                "--no-cache-dir", "--disable-pip-version-check", str(wheel_a),
-            ],
-            cwd=runtime,
-            environment=environment_vars,
-        )
-        if install is None or install.returncode != 0:
-            _raise("candidate_install_failed")
-
-        _install_venv_gui_blocker(python, environment, runtime, environment_vars)
-
-        probe_code = (
-            "import pathlib, traceveil, traceveil.v2; "
-            "print(pathlib.Path(traceveil.__file__).resolve()); "
-            "print(pathlib.Path(traceveil.v2.__file__).resolve())"
-        )
-        probe = _run([str(python), "-c", probe_code], cwd=runtime, environment=environment_vars)
-        if (
-            probe is None or probe.returncode != 0
-            or str(root).encode("utf-8") in probe.stdout + probe.stderr
-        ):
-            _raise("candidate_import_failed")
-        locations = probe.stdout.decode("utf-8", errors="replace").splitlines()
-        env_root = environment.resolve()
-        try:
-            imported_ok = len(locations) == 2 and all(
-                Path(item).resolve().is_relative_to(env_root) and not Path(item).resolve().is_relative_to(root)
-                for item in locations
-            )
-        except (OSError, RuntimeError, ValueError):
-            imported_ok = False
-        if not imported_ok:
-            _raise("candidate_import_failed")
-        installed_ok = True
-
-        version = _run([str(python), "-m", "traceveil", "--version"], cwd=runtime, environment=environment_vars)
-        if (
-            version is None or version.returncode != 0 or not _private_process_output(version, root)
-            or version.stdout.decode("utf-8", errors="replace").strip() != f"traceveil {package_version}"
-        ):
-            _raise("candidate_version_failed")
-        smoke.append("--version")
-
-        demo = _run([str(python), "-m", "traceveil", "demo", "--json"], cwd=runtime, environment=environment_vars)
-        demo_data = _decode_json(demo)
-        if (
-            demo is None or demo.returncode != 0 or not _private_process_output(demo, root)
-            or not isinstance(demo_data, dict) or demo_data.get("status") != "PASS"
-        ):
-            _raise("candidate_demo_failed")
-        smoke.append("demo")
-
-        _scan_installation(python, runtime, environment_vars, root)
-
-        module_dir = Path(locations[1]).resolve().parent
-        gateway = module_dir / "data" / "case504" / "gateway.jsonl"
-        app = module_dir / "data" / "case504" / "app.jsonl"
-        prepared = runtime / "prepared-candidate.md"
-        prepare_args = [
-            str(python), "-m", "traceveil", "prepare",
-            "--source", str(gateway), "--source", str(app),
-            "--kind", "request-jsonl", "--format", "markdown",
-        ]
-        prepare = _run([*prepare_args, "--out", str(prepared)], cwd=runtime, environment=environment_vars)
-        if not _report_pass_report(prepare, mode="prepare", root=root) or not prepared.is_file():
-            _raise("candidate_prepare_failed")
-        prepared_bytes = None
-        try:
-            prepared_bytes = prepared.read_bytes()
-        except OSError:
-            pass
-        if prepared_bytes is None or any(marker in prepared_bytes for marker in _RAW_VALUE_SENTINELS):
-            _raise("candidate_prepare_failed")
-        smoke.append("prepare")
-
-        audit = _run(
-            [
-                str(python), "-m", "traceveil", "audit",
-                "--source", str(gateway), "--source", str(app),
-                "--kind", "request-jsonl", "--candidate", str(prepared),
-            ],
-            cwd=runtime,
-            environment=environment_vars,
-        )
-        if not _report_pass_report(audit, mode="audit", root=root):
-            _raise("candidate_audit_failed")
-        smoke.append("audit")
-
-        unknown_candidate = runtime / "unknown-third-party.txt"
-        unknown_setup_failed = False
-        try:
-            unknown_candidate.write_bytes(b"Locally synthesized third-party report text.\n")
-        except OSError:
-            unknown_setup_failed = True
-        if unknown_setup_failed:
-            _raise("candidate_smoke_setup_failed")
-        unknown = _run(
-            [
-                str(python), "-m", "traceveil", "audit",
-                "--source", str(gateway), "--source", str(app),
-                "--kind", "request-jsonl", "--candidate", str(unknown_candidate),
-            ],
-            cwd=runtime,
-            environment=environment_vars,
-        )
-        unknown_report = _decode_json(unknown)
-        if (
-            unknown is None or unknown.returncode != 3 or not _private_process_output(unknown, root)
-            or not isinstance(unknown_report, dict) or unknown_report.get("exit_code") != 3
-        ):
-            _raise("candidate_review_smoke_failed")
-        smoke.append("unknown-candidate-review")
-
-        missing_source = runtime / "PRIVATE_PACKAGE_AUDIT_MISSING_SOURCE.jsonl"
-        missing = _run(
-            [
-                str(python), "-m", "traceveil", "audit",
-                "--source", str(missing_source), "--kind", "request-jsonl",
-                "--candidate", str(prepared),
-            ],
-            cwd=runtime,
-            environment=environment_vars,
-        )
-        missing_data = _decode_json(missing)
-        if (
-            missing is None or missing.returncode != 2 or not _private_process_output(missing, root)
-            or not isinstance(missing_data, dict)
-            or missing_data.get("error", {}).get("code") != "source_read_error"
-        ):
-            _raise("candidate_error_smoke_failed")
-        smoke.append("missing-source-error")
-
-        preserved_target = runtime / "existing-candidate.share"
-        original_existing_bytes = b"KEEP_EXISTING_PACKAGE_AUDIT_OUTPUT\r\n\x00"
-        existing_setup_failed = False
-        try:
-            preserved_target.write_bytes(original_existing_bytes)
-        except OSError:
-            existing_setup_failed = True
-        if existing_setup_failed:
-            _raise("candidate_smoke_setup_failed")
-        overwrite = _run([*prepare_args, "--out", str(preserved_target)], cwd=runtime, environment=environment_vars)
-        overwrite_data = _decode_json(overwrite)
-        unchanged_bytes = None
-        try:
-            unchanged_bytes = preserved_target.read_bytes()
-        except OSError:
-            pass
-        existing_output_preserved = unchanged_bytes == original_existing_bytes
-        if (
-            overwrite is None or overwrite.returncode != 2 or not _private_process_output(overwrite, root)
-            or not isinstance(overwrite_data, dict)
-            or overwrite_data.get("error", {}).get("code") != "output_exists"
-            or not existing_output_preserved
-        ):
-            _raise("candidate_no_overwrite_smoke_failed")
-        smoke.append("existing-output-preserved")
-
-    source_artifacts_after = _artifact_state(root)
-    source_unchanged = source_artifacts_before == source_artifacts_after
-    if not source_unchanged:
+    if source_artifacts_before != _artifact_state(root):
         _raise("source_tree_build_artifact_created")
-
+    if _source_manifest(root, _source_input_paths(root)) != (source_files, source_digest):
+        _raise("package_source_changed")
+    # Keep the existing report shape for clients that consume the seven primary checks.
+    additional = ("scan", "headless-tkinter-blocked", "console-script", "bench-dev")
     return PackageAuditReport(
         status="pass",
-        package_name="traceveil",
-        version=package_version,
+        package_name=inspection.package_name,
+        version=inspection.version,
         candidate_sha256=candidate_digest,
         source_manifest_sha256=source_digest,
         source_files=source_files,
-        runtime_dependencies=dependencies,
-        wheel_members=members,
-        rebuild_logical_differences=logical_differences,
-        installed_from_isolated_environment=installed_ok,
-        source_tree_build_artifacts_unchanged=source_unchanged,
-        existing_output_preserved=existing_output_preserved,
-        successful_smoke_steps=tuple(smoke),
+        runtime_dependencies=inspection.runtime_dependencies,
+        wheel_members=inspection.members,
+        rebuild_logical_differences=(),
+        installed_from_isolated_environment=True,
+        source_tree_build_artifacts_unchanged=True,
+        existing_output_preserved="existing-output-preserved" in steps,
+        successful_smoke_steps=tuple(step for step in steps if step not in additional),
         build_tools=tools,
-        additional_successful_smoke_steps=("scan", "headless-tkinter-blocked"),
+        additional_successful_smoke_steps=tuple(step for step in additional if step in steps),
     )
 
 
@@ -1595,7 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(arguments) > 1:
         sys.stderr.write('{"error":{"code":"invalid_arguments"}}\n')
         return 2
-    root = arguments[0] if arguments else Path(__file__).resolve().parents[3]
+    root = arguments[0] if arguments else Path(__file__).resolve().parents[1]
     try:
         report = run_package_audit(root)
     except PackageAuditError as exc:

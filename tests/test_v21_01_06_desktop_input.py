@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from traceveil.v2.contracts import InputKind, MAX_LINE_BYTES, MAX_TOTAL_INPUT_BYTES
+from traceveil.v2.contracts import InputKind, MAX_LINE_BYTES
 from traceveil.v2.demo_sample import BUNDLED_CASE504_DIR
 from traceveil.v2.desktop_app import DesktopAppController, create_tk_desktop_app
 
@@ -106,6 +106,82 @@ class V210106DesktopInputTests(unittest.TestCase):
             self.assertEqual(after.source_labels, before.source_labels)
             self.assertEqual(after.input_revision, before.input_revision)
             self.assertEqual(picker.calls, 2)
+
+    def test_deep_unknown_text_guess_does_not_raise_or_keep_old_demo_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deep = root / "deep.txt"
+            deep.write_text("[" * 1500 + "0" + "]" * 1500, encoding="utf-8")
+            controller = DesktopAppController(
+                _Clipboard(), file_picker=_Picker([deep])
+            )
+            controller.load_demo()
+            self.assertTrue(controller.state.can_copy)
+            state = controller.select_explicit_files()
+            self.assertEqual(state.source_labels, ("已选来源 1",))
+            self.assertFalse(state.can_copy)
+            self.assertFalse(controller.session.synthetic_demo)
+
+    def test_switching_from_demo_to_real_file_clears_demo_policy_and_question(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "real.txt"
+            path.write_text("status=504 error=TimeoutError line=42\n", encoding="utf-8")
+            controller = DesktopAppController(
+                _Clipboard(), file_picker=_Picker([path])
+            )
+            controller.load_demo()
+            state = controller.select_explicit_files(
+                declared_kinds=[InputKind.TERMINAL_TEXT]
+            )
+            self.assertFalse(controller.session.synthetic_demo)
+            self.assertEqual(controller.session.question, "")
+            self.assertEqual(controller.session.allowed_basenames, frozenset())
+            self.assertEqual(state.source_labels, ("已选来源 1",))
+
+    def test_editing_or_removing_demo_sources_drops_demo_only_filename_allowance(self):
+        traceback = (
+            "Traceback (most recent call last):\n"
+            '  File "/tmp/client.py", line 1, in <module>\n'
+            "    run()\n"
+            "ValueError: boom\n"
+        )
+        controller = DesktopAppController(_Clipboard())
+        controller.load_demo(run_verify=False)
+        controller.remove_source(1)
+        controller.remove_source(0)
+        controller.add_pasted_source(traceback, declared_kind=InputKind.PYTHON_TRACEBACK)
+        self.assertFalse(controller.session.synthetic_demo)
+        self.assertEqual(controller.session.allowed_basenames, frozenset())
+        self.assertEqual(controller.session.question, "")
+        self.assertEqual(controller.run_prepare_sync().exit_code, 0)
+        self.assertNotIn("client.py", controller.state.preview_text)
+
+        controller.load_demo(run_verify=False)
+        app = '{"req":"r-17","event":"TimeoutError","line":42,"file":"/tmp/client.py"}\n'
+        controller.edit_source(1, app)
+        self.assertFalse(controller.session.synthetic_demo)
+        self.assertEqual(controller.session.allowed_basenames, frozenset())
+        self.assertEqual(controller.session.question, "")
+        outcome = controller.run_prepare_sync()
+        self.assertTrue(outcome.approved, outcome.report.to_public_json())
+        self.assertNotIn("client.py", outcome.snapshot.to_text())
+
+    def test_direct_session_clear_refreshes_attached_view_before_state_is_read(self):
+        class View:
+            state = None
+
+            def render(self, state):
+                self.state = state
+
+        view = View()
+        controller = DesktopAppController(_Clipboard(), view=view)
+        controller.load_demo()
+        controller.set_raw_view_visible(True)
+        self.assertTrue(view.state.can_save)
+        controller.session.clear()
+        self.assertFalse(view.state.source_labels)
+        self.assertFalse(view.state.active_raw_text or view.state.preview_text)
+        self.assertFalse(view.state.can_copy or view.state.can_save)
 
     def test_empty_window_traceback_input_verifies_without_demo(self):
         controller = DesktopAppController(_Clipboard())
@@ -274,7 +350,11 @@ class V210106DesktopInputTests(unittest.TestCase):
             controller = DesktopAppController(clip, file_picker=_Picker(paths))
             controller.select_explicit_files(declared_kinds=[InputKind.TERMINAL_TEXT])
             controller.remove_source(0)
-            self.assertEqual(len(controller._entries), len(controller._source_file_paths))
+            self.assertEqual(len(controller.state.source_labels), len(controller.session.sources))
+            self.assertEqual(len(controller.session.sources), 1)
+            self.assertTrue(controller.run_prepare_sync().approved)
+            self.assertEqual(controller.save_verified_snapshot(paths[1]).code, "output_is_input")
+            self.assertEqual(controller.save_verified_snapshot(paths[0]).code, "output_exists")
 
     def test_tk_combobox_traceback_and_auto_jsonl_file_flow_match_core(self):
         try:

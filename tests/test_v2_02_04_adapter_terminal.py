@@ -12,7 +12,6 @@ from traceveil.v2.contracts import (
     Location,
     PolicyAction,
     SectionStatus,
-    TextSpan,
 )
 from traceveil.v2.ingest import paste_input, read_sources
 from traceveil.v2.policy import ManualAnnotation

@@ -30,3 +30,6 @@ where = ["src"]
 [tool.setuptools.data-files]
 "share/traceveil/schemas" = ["schemas/*.json"]
 "share/traceveil/examples" = ["examples/*.jsonl"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]

@@ -1,47 +1,38 @@
-"""Independent Python traceback order, multiplicity, path-identity, and chain verifier (V2-03-08).
-
-Design invariants:
-- Independently parses the original traceback ``Source`` via ``parse_python_traceback``
-  and compares it directly against parsed final candidate bytes from ``V2-03-05``
-  without reading any generator mapping table or renderer intermediate state.
-- Compares ordered frames by position (``chain_index``, ``frame_index``, ``line``,
-  ``function``), recursion multiplicity, strict 1-to-1 file-identity equivalence
-  (preventing two distinct same-basename files from collapsing onto one alias),
-  and full exception chain / terminal exception type.
-- Incomplete source tracebacks escalate to ``SectionStatus.REVIEW``; unrequested
-  cross-file request correlation is explicitly reported as ``SectionStatus.NA``.
-"""
+"""Independently verify traceback structure, redaction and missing-module evidence."""
 
 from __future__ import annotations
 
 import ast
 import builtins
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 import io
 import json
 import keyword
 import re
 import tokenize
+from typing import Any, NamedTuple
 import unicodedata
-from typing import Any
 import warnings
 
-from .adapter_traceback import parse_python_traceback
-from .candidate_parser import ParsedExternalCandidate
+from .adapter_traceback import ParsedTracebackResult, parse_python_traceback
+from .candidate_parser import ParsedCandidateRecord, ParsedExternalCandidate
 from .contracts import (
     IssueRef,
+    LocalDiagnosticQuery,
+    QueryKind,
     RecordKind,
     SectionResult,
     SectionStatus,
     Source,
-    LocalDiagnosticQuery,
-    QueryKind,
 )
 
 _TRACEBACK_HEADER = "Traceback (most recent call last):"
-_CAUSE_CONNECTOR = "The above exception was the direct cause of the following exception:"
-_CONTEXT_CONNECTOR = "During handling of the above exception, another exception occurred:"
+_CONNECTORS = {
+    "The above exception was the direct cause of the following exception:": "cause",
+    "During handling of the above exception, another exception occurred:": "context",
+}
 _INDEPENDENT_FRAME_RE = re.compile(
     r'^  File "(?P<path>[^"]+)"'
     r'(?:, line (?P<line>\d+))?'
@@ -52,6 +43,8 @@ _INDEPENDENT_EXCEPTION_RE = re.compile(
     r"^(?P<exc>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
     r"(?::(?P<msg>.*))?$"
 )
+_MODULE_ERRORS = ("ModuleNotFoundError", "builtins.ModuleNotFoundError")
+_MODULE_MESSAGE = re.compile(r'''No module named (?:'([^']*)'|"([^"]*)")''')
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +52,7 @@ class _FrameRun:
     chain_index: int
     first_frame_index: int
     count: int
-    raw_path: str
+    path_key: str = field(repr=False)
     line: int | None
     function: str
 
@@ -69,9 +62,15 @@ class _ExpectedException:
     chain_index: int
     relation: str
     exception_type: str
-    message: str | None = None
-    line: int = 0
-    record_order: int = 0
+    message: str | None = field(repr=False)
+    line: int
+    frames_before: int
+
+    @property
+    def missing_module(self) -> str | None:
+        if self.exception_type in _MODULE_ERRORS:
+            return _module_name(self.message)
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,132 +78,88 @@ class _OriginalTracebackScan:
     frame_runs: tuple[_FrameRun, ...]
     frame_count: int
     exceptions: tuple[_ExpectedException, ...]
-    exception_events: tuple[tuple[int, str, int], ...]
     dangling_connector: bool
     incomplete: bool
+    invalid_number_line: int | None
 
 
-def _scan_original_traceback_independently(source: Source) -> _OriginalTracebackScan:
-    """Count and order traceback semantics directly from original source text.
-
-    Repeat directives remain compressed as runs. Their decimal counts are never
-    used to allocate a frame list, so adversarially large values have bounded
-    memory cost.
-    """
-    frame_runs: list[_FrameRun] = []
+def scan_original_traceback(source: Source) -> _OriginalTracebackScan:
+    """Count exact frame runs directly from text, independently of adapter expansion limits."""
+    runs: list[_FrameRun] = []
     exceptions: list[_ExpectedException] = []
-    frame_count = 0
-    in_traceback = False
+    frame_count = frame_index = 0
     chain_index = -1
-    frame_index = 0
-    last_frame: tuple[int, str, int | None, str] | None = None
-    pending_relation = "primary"
-    pending_connector = False
-    dangling_connector = False
-    incomplete = False
-    saw_traceback = False
+    relation = "primary"
+    in_traceback = dangling = incomplete = False
+    invalid_number_line = None
 
-    for physical_line_number, raw_line in enumerate(source.raw_text.splitlines(), 1):
-        line = raw_line
+    for line_number, line in enumerate(source.raw_text.splitlines(), 1):
         if not line.strip():
             continue
-
-        if pending_connector and not in_traceback and line != _TRACEBACK_HEADER and line not in (
-            _CAUSE_CONNECTOR,
-            _CONTEXT_CONNECTOR,
-        ):
-            dangling_connector = True
-            pending_connector = False
-            pending_relation = "primary"
-
         if line == _TRACEBACK_HEADER:
             if in_traceback:
                 incomplete = True
-            saw_traceback = True
             in_traceback = True
             chain_index += 1
             frame_index = 0
-            last_frame = None
             continue
-
-        if line == _CAUSE_CONNECTOR or line == _CONTEXT_CONNECTOR:
-            if in_traceback or not exceptions:
-                dangling_connector = True
-            if pending_connector:
-                dangling_connector = True
-            pending_connector = True
-            pending_relation = "cause" if line == _CAUSE_CONNECTOR else "context"
+        if line in _CONNECTORS:
+            if in_traceback or not exceptions or relation != "primary":
+                dangling = True
+            relation = _CONNECTORS[line]
             continue
-
-        frame_match = _INDEPENDENT_FRAME_RE.fullmatch(line)
-        if frame_match is not None:
-            if not in_traceback:
+        frame = _INDEPENDENT_FRAME_RE.fullmatch(line)
+        if not in_traceback:
+            if relation != "primary":
+                dangling = True
+                relation = "primary"
+            if frame:
                 incomplete = True
-                continue
-            path = frame_match.group("path")
-            raw_line_number = frame_match.group("line")
-            frame_line = int(raw_line_number) if raw_line_number is not None else None
-            function = (frame_match.group("func") or "<unknown>").strip()
+            continue
+
+        if frame:
             frame_index += 1
             frame_count += 1
-            frame_runs.append(
-                _FrameRun(chain_index, frame_index, 1, path, frame_line, function)
-            )
-            last_frame = (chain_index, path, frame_line, function)
+            path = frame["path"].replace("\\\\", "/").replace("\\", "/")
+            try:
+                frame_line = int(frame["line"]) if frame["line"] is not None else None
+            except ValueError:
+                # The privacy verifier still needs exception text after a number
+                # that exceeds Python's decimal conversion limit.
+                invalid_number_line = invalid_number_line or line_number
+                frame_line = None
+            runs.append(_FrameRun(
+                chain_index, frame_index, 1, path, frame_line, (frame["func"] or "<unknown>").strip(),
+            ))
             continue
 
-        repeat_match = _INDEPENDENT_REPEAT_RE.fullmatch(line)
-        if repeat_match is not None and in_traceback and last_frame is not None:
-            repeat_count = int(repeat_match.group("count"))
-            if repeat_count:
-                repeat_chain, path, frame_line, function = last_frame
-                frame_runs.append(
-                    _FrameRun(
-                        repeat_chain,
-                        frame_index + 1,
-                        repeat_count,
-                        path,
-                        frame_line,
-                        function,
-                    )
-                )
-                frame_index += repeat_count
-                frame_count += repeat_count
-            continue
-
-        if in_traceback:
-            exception_match = _INDEPENDENT_EXCEPTION_RE.fullmatch(line)
-            if exception_match is not None:
-                if frame_index == 0:
-                    incomplete = True
-                exceptions.append(
-                    _ExpectedException(
-                        chain_index,
-                        pending_relation,
-                        exception_match.group("exc"),
-                        exception_match.group("msg"),
-                        physical_line_number,
-                        frame_count,
-                    )
-                )
-                in_traceback = False
-                last_frame = None
-                pending_relation = "primary"
-                pending_connector = False
+        repeat = _INDEPENDENT_REPEAT_RE.fullmatch(line)
+        if repeat and frame_index:
+            try:
+                count = int(repeat["count"])
+            except ValueError:
+                invalid_number_line = invalid_number_line or line_number
                 continue
+            runs[-1] = replace(runs[-1], count=runs[-1].count + count)
+            frame_index += count
+            frame_count += count
+            continue
 
-    if pending_connector:
-        dangling_connector = True
-    if in_traceback or not saw_traceback or not frame_count or not exceptions:
-        incomplete = True
+        exception = _INDEPENDENT_EXCEPTION_RE.fullmatch(line)
+        if exception:
+            if not frame_index:
+                incomplete = True
+            exceptions.append(_ExpectedException(
+                chain_index, relation, exception["exc"], exception["msg"], line_number, frame_count,
+            ))
+            in_traceback = False
+            relation = "primary"
 
     return _OriginalTracebackScan(
-        tuple(frame_runs),
-        frame_count,
-        tuple(exceptions),
-        tuple((exc.line, exc.relation, exc.chain_index) for exc in exceptions),
-        dangling_connector,
-        incomplete,
+        tuple(runs), frame_count, tuple(exceptions),
+        dangling or relation != "primary",
+        incomplete or in_traceback or not frame_count or not exceptions,
+        invalid_number_line,
     )
 
 
@@ -236,16 +191,6 @@ class TracebackVerificationResult:
             "extra_match_count": self.extra_match_count,
             "issues": [issue.to_public_dict() for issue in self.issues],
         }
-
-
-def _candidate_file_identity(fields: Any) -> str | None:
-    fid = fields.get("file_id")
-    if type(fid) is str and fid:
-        return fid
-    fname = fields.get("file")
-    if type(fname) is str and fname:
-        return fname
-    return None
 
 
 _SPACE_RE = re.compile(r"\s+")
@@ -308,124 +253,375 @@ def _is_sensitive_identifier(value: str) -> bool:
     return len(value) >= 12 and any(char.isupper() for char in value)
 
 
-def _segment_residual_fragments(segment_text: str, kind: str) -> tuple[str, ...]:
-    """Extract exact, literal, and high-signal fragments from removed text."""
-    fragments: set[str] = set()
-    normalized = _normalize_residual_text(segment_text)
-    if normalized and (kind == "source_code_line" or len(normalized) >= 8):
-        fragments.add(normalized)
+def _code_fragments(text: str) -> Iterator[str]:
+    """Traceback snippets may end mid-expression. Keep the tokens decoded so far."""
+    try:
+        for item in tokenize.generate_tokens(io.StringIO(text).readline):
+            if item.type == tokenize.NAME and _is_sensitive_identifier(item.string):
+                yield item.string
+            elif item.type == tokenize.STRING:
+                try:
+                    with warnings.catch_warnings():
+                        # Literal escape diagnostics in pasted code vary by Python
+                        # version and must not echo source fragments to stderr.
+                        warnings.filterwarnings("ignore", message=r"invalid (?:octal )?escape sequence")
+                        literal = ast.literal_eval(item.string)
+                except (SyntaxError, ValueError):
+                    continue
+                if type(literal) is str:
+                    yield literal
+    except (tokenize.TokenError, SyntaxError):
+        return
 
+
+def _segment_residual_fragments(text: str, kind: str, normalized: str) -> set[str]:
+    fragments = set()
     if kind == "source_code_line":
-        try:
-            tokens = tokenize.generate_tokens(io.StringIO(segment_text).readline)
-            for item in tokens:
-                if item.type == tokenize.STRING:
-                    try:
-                        with warnings.catch_warnings():
-                            warnings.simplefilter("ignore", SyntaxWarning)
-                            literal = ast.literal_eval(item.string)
-                    except (SyntaxError, ValueError):
-                        continue
-                    if type(literal) is str and literal.strip():
-                        value = _normalize_residual_text(literal)
-                        if value:
-                            fragments.add(value)
-                elif item.type == tokenize.NAME and _is_sensitive_identifier(item.string):
-                    fragments.add(_normalize_residual_text(item.string))
-        except (IndentationError, tokenize.TokenError, SyntaxError):
-            pass
+        fragments.add(normalized)
+        fragments.update(_normalize_residual_text(value) for value in _code_fragments(text))
     else:
-        # A quoted payload in an exception message is useful evidence even when
-        # the surrounding message has been partially rewritten.
-        for match in re.finditer(r"['\"]([^'\"\r\n]+)['\"]", segment_text):
-            value = _normalize_residual_text(match.group(1))
-            if value:
-                fragments.add(value)
-        for identifier in _IDENTIFIER_RE.findall(segment_text):
+        if len(normalized) >= 8:
+            fragments.add(normalized)
+        for match in re.finditer(r"['\"]([^'\"\r\n]+)['\"]", text):
+            fragments.add(_normalize_residual_text(match[1]))
+        for identifier in _IDENTIFIER_RE.findall(text):
             if _is_sensitive_identifier(identifier):
                 fragments.add(_normalize_residual_text(identifier))
-        for numeric_token in re.findall(r"(?<!\w)\d{6,}(?!\w)", segment_text):
-            fragments.add(numeric_token)
+        fragments.update(re.findall(r"(?<!\w)\d{6,}(?!\w)", text))
 
-    # Preserve salient sub-identifiers from literal markers such as a synthetic
-    # canary while avoiding generic words such as "source" or "message".
-    for match in _SENSITIVE_IDENTIFIER_RE.finditer(segment_text):
-        value = _normalize_residual_text(match.group(0))
-        if value and value not in _SENSITIVE_STOP_WORDS:
+    for match in _SENSITIVE_IDENTIFIER_RE.finditer(text):
+        value = _normalize_residual_text(match[0])
+        if value not in _SENSITIVE_STOP_WORDS:
             fragments.add(value)
-    return tuple(fragment for fragment in fragments if fragment)
+    fragments.discard("")
+    return fragments
 
 
-def _iter_decoded_json_strings(raw_text: str):
-    """Yield every string key and value from JSONL records without recursion."""
-    overflow = False
-    for line in raw_text.splitlines():
+def _module_name(message: str | None) -> str | None:
+    match = _MODULE_MESSAGE.fullmatch((message or "").strip())
+    if match is None:
+        return None
+    return match[1] or match[2] or None
+
+
+def _source_safe_field_values(parsed: ParsedTracebackResult) -> dict[str, set[str]]:
+    """Only ignore values in the diagnostic fields that intentionally retain them."""
+    return {
+        "file": {frame.basename for frame in parsed.frames if frame.basename},
+        "function": {frame.function for frame in parsed.frames if frame.function},
+        "exception_type": {exc.exception_type for exc in parsed.exceptions if exc.exception_type},
+        "relation": {exc.relation for exc in parsed.exceptions if exc.relation},
+        "missing_module": {name for exc in parsed.exceptions if (name := _module_name(exc.raw_message))},
+    }
+
+
+def _decoded_candidate_text(
+    raw_text: str,
+    safe: Mapping[str, set[str]],
+    *,
+    whole_document: bool = False,
+) -> set[str] | None:
+    """Inspect nested JSON keys and values once, including formatted bundles."""
+    values = set()
+    documents = [raw_text] if whole_document else raw_text.splitlines()
+    for line in documents:
         candidate_line = line.strip()
         if not candidate_line or candidate_line[0] not in "[{\"":
             continue
         try:
             document = json.loads(candidate_line)
-        except (json.JSONDecodeError, RecursionError, ValueError):
+        except (RecursionError, ValueError):
             continue
 
-        pending: list[tuple[Any, tuple[str, ...]]] = [(document, ())]
+        pending: list[tuple[Any, str | None]] = [(document, None)]
         visited = 0
-        while pending and visited < 200_000:
-            current, path = pending.pop()
+        while pending:
+            if visited >= 200_000:
+                return None  # Unscanned text cannot establish successful redaction.
+            current, name = pending.pop()
             visited += 1
             if type(current) is dict:
                 for key, child in current.items():
-                    if type(key) is str:
-                        yield path, key, True
-                        pending.append((child, path + (key,)))
+                    if key not in _STRUCTURAL_JSON_KEYS:
+                        values.add(_normalize_residual_text(key))
+                    pending.append((child, key))
             elif type(current) is list:
-                for child in current:
-                    pending.append((child, path))
+                pending.extend((child, name) for child in current)
             elif type(current) is str:
-                yield path, current, False
-        if pending:
-            overflow = True
-            break
-    if overflow:
-        # The byte-limited candidate still exceeded the structural scan budget.
-        # Signal callers to fail closed instead of silently skipping its tail.
-        yield (), None, False
+                if name not in safe or current not in safe[name]:
+                    values.add(_normalize_residual_text(current))
+    return values
 
 
-def _source_safe_field_values(parsed_src: Any) -> dict[str, frozenset[str]]:
-    """Values already intentionally represented by traceback record fields."""
-    safe: dict[str, set[str]] = {
-        "file": set(),
-        "function": set(),
-        "exception_type": set(),
-        "relation": set(),
-        "missing_module": set(),
-    }
-    for frame in parsed_src.frames:
-        if frame.basename:
-            safe["file"].add(frame.basename)
-        if frame.function:
-            safe["function"].add(frame.function)
-    for exception in parsed_src.exceptions:
-        if exception.exception_type:
-            safe["exception_type"].add(exception.exception_type)
-        if exception.relation:
-            safe["relation"].add(exception.relation)
-        message = exception.raw_message or ""
-        module_match = re.fullmatch(r'''No module named (?:'([^']*)'|"([^"]*)")''', message.strip())
-        if module_match is not None:
-            module_name = module_match.group(1) if module_match.group(1) is not None else module_match.group(2)
-            if module_name:
-                safe["missing_module"].add(module_name)
-    return {name: frozenset(values) for name, values in safe.items()}
+def _residual_issues(
+    parsed: ParsedTracebackResult,
+    raw_text: str | None,
+    *,
+    whole_document: bool = False,
+) -> Iterator[IssueRef]:
+    if not raw_text or not parsed.pending_segments:
+        return
+    normalized_raw = _normalize_residual_text(raw_text)
+    decoded = _decoded_candidate_text(
+        raw_text,
+        _source_safe_field_values(parsed),
+        whole_document=whole_document,
+    )
+    for segment in parsed.pending_segments:
+        if segment.kind not in {"source_code_line", "exception_message"} or not segment.raw_text:
+            continue
+        normalized = _normalize_residual_text(segment.raw_text)
+        fragments = _segment_residual_fragments(segment.raw_text, segment.kind, normalized)
+        if (
+            decoded is None
+            or (normalized in fragments and normalized in normalized_raw)
+            or any(_residual_fragment_matches(fragment, value) for fragment in fragments for value in decoded)
+        ):
+            loc = segment.location
+            yield IssueRef(
+                "traceback_source_code_residual", "utility", "fail", parsed.source_id, loc.record, loc.line,
+            )
 
 
-def _contains_path_syntax(value: str) -> bool:
-    return "/" in value or "\\" in value or re.match(r"^[A-Za-z]:", value) is not None
+@dataclass(frozen=True, slots=True)
+class _CandidateException:
+    entry: ParsedCandidateRecord
+    chain_index: int | None
+    frames_before: int
+    source_line: int | None
+
+    @property
+    def fields(self) -> Mapping[str, Any]:
+        return self.entry.fields
+
+    def failure(self, code: str) -> IssueRef:
+        return IssueRef(code, "utility", "fail", self.entry.source, self.entry.record, self.source_line)
 
 
-def _source_basename(canonical_path: str) -> str:
-    return canonical_path.rsplit("/", 1)[-1]
+def _trace_records(
+    source_id: int, records: Sequence[ParsedCandidateRecord], scan: _OriginalTracebackScan,
+) -> tuple[list[ParsedCandidateRecord], list[_CandidateException]]:
+    lines = {exc.chain_index: exc.line for exc in scan.exceptions}
+    frames = []
+    exceptions = []
+    for rec in records:
+        if rec.source != source_id:
+            continue
+        if rec.kind == RecordKind.TRACEBACK_FRAME:
+            frames.append(rec)
+        elif rec.kind == RecordKind.TRACEBACK_EXCEPTION:
+            chain = rec.fields.get("chain_index")
+            # Native and mapped field values are untrusted. In particular False
+            # must not resolve to the source line of chain zero.
+            if type(chain) is not int:
+                chain = None
+            exceptions.append(_CandidateException(rec, chain, len(frames), lines.get(chain)))
+    return frames, exceptions
+
+
+def _file_conflict(fields: Mapping[str, Any], path_key: str) -> bool:
+    for name in ("file", "file_id"):
+        if name not in fields:
+            continue
+        value = fields[name]
+        if type(value) is not str or "/" in value or "\\" in value or re.match(r"^[A-Za-z]:", value):
+            return True
+    if "file" in fields and "file_id" in fields:
+        return fields["file"] not in (fields["file_id"], path_key.rsplit("/", 1)[-1])
+    return False
+
+
+def _frame_changes(
+    run: _FrameRun,
+    frame_index: int,
+    fields: Mapping[str, Any],
+    forward: dict[str, str],
+    reverse: dict[str, str],
+) -> Iterator[str]:
+    for name, expected, code in (
+        ("chain_index", run.chain_index, "traceback_chain_index_changed"),
+        ("frame_index", frame_index, "traceback_frame_order_changed"),
+        ("line", run.line, "traceback_line_changed"),
+        ("function", run.function, "traceback_function_changed"),
+    ):
+        value = fields.get(name)
+        if type(value) is not type(expected) or value != expected:
+            yield code
+    if "code" in fields and fields["code"] != "[REMOVED]":
+        yield "traceback_source_code_not_removed"
+    if _file_conflict(fields, run.path_key):
+        yield "traceback_file_identity_conflict"
+
+    alias = fields.get("file_id")
+    if type(alias) is not str or not alias:
+        alias = fields.get("file")
+    if type(alias) is not str or not alias:
+        yield "traceback_file_identity_missing"
+        return
+    if forward.setdefault(run.path_key, alias) != alias:
+        yield "traceback_file_identity_split"
+    if reverse.setdefault(alias, run.path_key) != run.path_key:
+        yield "traceback_file_identity_merged"
+
+
+def _frame_issues(
+    source_id: int, scan: _OriginalTracebackScan, frames: Sequence[ParsedCandidateRecord],
+) -> Iterator[IssueRef]:
+    # Never expand a compressed source run beyond the actual candidate size.
+    if len(frames) != scan.frame_count:
+        yield IssueRef("traceback_frame_count_mismatch", "utility", "fail", source_id)
+        return
+    forward: dict[str, str] = {}
+    reverse: dict[str, str] = {}
+    candidates = iter(frames)
+    for run in scan.frame_runs:
+        for index in range(run.first_frame_index, run.first_frame_index + run.count):
+            frame = next(candidates)
+            for code in _frame_changes(run, index, frame.fields, forward, reverse):
+                yield IssueRef(code, "utility", "fail", frame.source, frame.record, frame.line_number)
+
+
+def _exception_issues(
+    source_id: int,
+    expected: Sequence[_ExpectedException],
+    actual: Sequence[_CandidateException],
+    frame_count: int,
+) -> Iterator[IssueRef]:
+    # Comparing frame and exception lists separately would miss frames moved
+    # across an exception boundary, even if all record numbers were renumbered.
+    count_changed = len(expected) != len(actual)
+    order_changed = count_changed or frame_count != (expected[-1].frames_before if expected else 0)
+    changes = []
+    for original, candidate in zip(expected, actual):
+        if original.frames_before != candidate.frames_before:
+            order_changed = True
+        if original.chain_index != candidate.chain_index:
+            order_changed = True
+            changes.append(candidate.failure("traceback_chain_index_changed"))
+        if original.relation != candidate.fields.get("relation"):
+            order_changed = True
+            changes.append(candidate.failure("traceback_exception_relation_changed"))
+        if original.exception_type != candidate.fields.get("exception_type"):
+            changes.append(candidate.failure("traceback_exception_type_changed"))
+    if order_changed:
+        yield IssueRef("traceback_record_order_changed", "utility", "fail", source_id)
+    if count_changed:
+        yield IssueRef("traceback_exception_count_mismatch", "utility", "fail", source_id)
+    yield from changes
+
+
+_ModuleEvidence = tuple[int, str, str, str]
+
+
+class _ModuleCounts(NamedTuple):
+    matched: int = 0
+    missing: int = 0
+    extra: int = 0
+
+
+def _candidate_evidence(exc: _CandidateException) -> _ModuleEvidence | None:
+    kind = exc.fields.get("exception_type")
+    relation = exc.fields.get("relation")
+    name = exc.fields["missing_module"]
+    if (
+        exc.chain_index is None or kind not in _MODULE_ERRORS
+        or relation not in ("primary", "cause", "context") or type(name) is not str
+    ):
+        return None
+    return exc.chain_index, relation, kind, name
+
+
+def _module_mismatches(
+    parsed: ParsedTracebackResult,
+    frames: Sequence[ParsedCandidateRecord],
+    exceptions: Sequence[_CandidateException],
+    expected: Mapping[_ModuleEvidence, _ExpectedException],
+    issues: list[IssueRef],
+) -> _ModuleCounts:
+    items = [
+        (exc, _candidate_evidence(exc)) for exc in exceptions if "missing_module" in exc.fields
+    ]
+    actual = Counter(item for _, item in items)
+    mismatches = [
+        IssueRef("missing_module_mismatch", "utility", "fail", frame.source, frame.record, frame.line_number)
+        for frame in frames if "missing_module" in frame.fields
+    ]
+    for exc, item in items:
+        if item not in expected or actual[item] > 1:
+            mismatches.append(exc.failure("missing_module_mismatch"))
+
+    # Each source chain has exactly one terminal exception. Candidate duplicates
+    # still count as extras and every affected record receives a diagnostic.
+    records = {exc.chain_index: exc.record for exc in parsed.exceptions}
+    missing = 0
+    for item, original in expected.items():
+        if item not in actual:
+            missing += 1
+            mismatches.append(IssueRef(
+                "missing_module_mismatch", "utility", "fail", parsed.source_id,
+                records.get(original.chain_index, 1), original.line,
+            ))
+    issues.extend(dict.fromkeys(mismatches))
+    matched = len(expected) - missing
+    return _ModuleCounts(matched, missing, len(items) - matched)
+
+
+def _check_exception_payloads(
+    parsed: ParsedTracebackResult,
+    scan: _OriginalTracebackScan,
+    frames: Sequence[ParsedCandidateRecord],
+    exceptions: Sequence[_CandidateException],
+    allowed_modules: frozenset[str] | None,
+    issues: list[IssueRef],
+) -> _ModuleCounts:
+    expected = {}
+    if allowed_modules is not None:
+        invalid = scan.incomplete or scan.dangling_connector
+        for exc in scan.exceptions:
+            if exc.exception_type not in _MODULE_ERRORS:
+                continue
+            name = exc.missing_module
+            if name is None or name not in allowed_modules:
+                invalid = True
+            else:
+                expected[exc.chain_index, exc.relation, exc.exception_type, name] = exc
+        if invalid or not expected:
+            issues.append(IssueRef("query_evidence_missing", "utility", "review", parsed.source_id))
+
+    for candidate in exceptions:
+        if allowed_modules is None and "missing_module" in candidate.fields:
+            issues.append(candidate.failure("unauthorized_diagnostic_field"))
+        if candidate.fields.get("message") not in (None, "[REMOVED]"):
+            issues.append(candidate.failure("traceback_message_not_removed"))
+
+    if allowed_modules is None:
+        return _ModuleCounts()
+    return _module_mismatches(parsed, frames, exceptions, expected, issues)
+
+
+def _unavailable(issue: IssueRef, checked: int = 0) -> TracebackVerificationResult:
+    return TracebackVerificationResult(
+        section=SectionResult("utility", SectionStatus(issue.severity), (issue.code,), checked, 1),
+        request_correlation_status=SectionStatus.NA,
+        issues=(issue,),
+        compared_frames=0,
+        compared_exceptions=0,
+    )
+
+
+def _verdict(
+    parsed: ParsedTracebackResult, scan: _OriginalTracebackScan, issues: Sequence[IssueRef],
+) -> tuple[SectionStatus, tuple[str, ...]]:
+    if issues:
+        failed = any(issue.severity == "fail" for issue in issues)
+        status = SectionStatus.FAIL if failed else SectionStatus.REVIEW
+        return status, tuple(dict.fromkeys(issue.code for issue in issues))
+    if parsed.status is not SectionStatus.PASS or scan.dangling_connector or scan.incomplete:
+        codes = list(parsed.reason_codes)
+        if scan.dangling_connector:
+            codes.append("dangling_exception_connector")
+        return SectionStatus.REVIEW, tuple(dict.fromkeys(codes)) or ("incomplete_source_traceback",)
+    return SectionStatus.PASS, ("traceback_chain_preserved",)
 
 
 def verify_traceback_chain(
@@ -434,539 +630,57 @@ def verify_traceback_chain(
     *,
     query: LocalDiagnosticQuery | None = None,
 ) -> TracebackVerificationResult:
-    """Independently verify ordered frames, line numbers, recursion count, and exception chain."""
+    """Compare the original traceback and the candidate without generator state."""
+    source_id = source.source_id
     if parsed_candidate.status is SectionStatus.ERROR:
-        issue = IssueRef(code="candidate_unreadable", section="utility", severity="error")
-        return TracebackVerificationResult(
-            section=SectionResult(
-                name="utility",
-                status=SectionStatus.ERROR,
-                reason_codes=("candidate_unreadable",),
-                checked_count=0,
-                issue_count=1,
-            ),
-            request_correlation_status=SectionStatus.NA,
-            issues=(issue,),
-            compared_frames=0,
-            compared_exceptions=0,
-        )
-
-    # The adapter supplies the coverage decision, while this separate scanner
-    # computes exact frame multiplicity from compressed repeat declarations.
-    # In particular, do not use the adapter's bounded expansion as verifier truth.
-    parsed_src = parse_python_traceback(source)
-    scan = _scan_original_traceback_independently(source)
-
+        return _unavailable(IssueRef("candidate_unreadable", "utility", "error"))
     if parsed_candidate.envelope_format is None and not parsed_candidate.external_mapped:
-        issue = IssueRef(
-            code="unsupported_candidate_format",
-            section="utility",
-            severity="review",
-            source=source.source_id,
-        )
-        return TracebackVerificationResult(
-            section=SectionResult(
-                name="utility",
-                status=SectionStatus.REVIEW,
-                reason_codes=("unsupported_candidate_format",),
-                checked_count=0,
-                issue_count=1,
-            ),
-            request_correlation_status=SectionStatus.NA,
-            issues=(issue,),
-            compared_frames=0,
-            compared_exceptions=0,
-        )
+        return _unavailable(IssueRef("unsupported_candidate_format", "utility", "review", source_id))
 
-    # Preserve the established REVIEW semantics for ordinary incomplete
-    # tracebacks. A dangling connector is handled below so an altered candidate
-    # can still be distinguished from the exact same incomplete source.
-    if scan.incomplete and not scan.dangling_connector and not (query is not None and query.kind is QueryKind.MISSING_MODULE):
-        issue = IssueRef(
-            code="incomplete_source_traceback",
-            section="utility",
-            severity="review",
-            source=source.source_id,
-        )
-        return TracebackVerificationResult(
-            section=SectionResult(
-                name="utility",
-                status=SectionStatus.REVIEW,
-                reason_codes=("incomplete_source_traceback",),
-                checked_count=scan.frame_count,
-                issue_count=1,
-            ),
-            request_correlation_status=SectionStatus.NA,
-            issues=(issue,),
-            compared_frames=0,
-            compared_exceptions=0,
+    allowed_modules = (
+        query.allowed_modules if query is not None and query.kind is QueryKind.MISSING_MODULE else None
+    )
+    scan = scan_original_traceback(source)
+    if scan.invalid_number_line is not None:
+        return _unavailable(IssueRef(
+            "invalid_traceback_number", "utility", "error", source_id, line=scan.invalid_number_line,
+        ))
+    parsed = parse_python_traceback(source)
+    if parsed.status is SectionStatus.ERROR:
+        return _unavailable(replace(parsed.issues[0], section="utility"))
+    # A dangling connector or an explicit query can still expose altered evidence.
+    if scan.incomplete and not scan.dangling_connector and allowed_modules is None:
+        return _unavailable(
+            IssueRef("incomplete_source_traceback", "utility", "review", source_id), scan.frame_count,
         )
 
-    cand_frames = [
-        rec
-        for rec in parsed_candidate.records
-        if rec.kind == str(RecordKind.TRACEBACK_FRAME) and rec.source == source.source_id
-    ]
-    cand_excs = [
-        rec
-        for rec in parsed_candidate.records
-        if rec.kind == str(RecordKind.TRACEBACK_EXCEPTION) and rec.source == source.source_id
-    ]
-    candidate_trace_records = [
-        rec
-        for rec in parsed_candidate.records
-        if rec.source == source.source_id
-        and rec.kind in {str(RecordKind.TRACEBACK_FRAME), str(RecordKind.TRACEBACK_EXCEPTION)}
-    ]
-
-    issues: list[IssueRef] = []
-
-    # Inspect both original candidate bytes and the complete decoded JSONL
-    # structure. JSON escaping, nested containers, Markdown fences, and external
-    # mapping rows must not create a separate privacy boundary.
-    if parsed_candidate.raw_text:
-        decoded_strings = tuple(_iter_decoded_json_strings(parsed_candidate.raw_text))
-        scan_overflow = any(candidate_value is None for _path, candidate_value, _is_key in decoded_strings)
-        normalized_raw = _normalize_residual_text(parsed_candidate.raw_text)
-        safe_field_values = _source_safe_field_values(parsed_src)
-        for segment in parsed_src.pending_segments:
-            if segment.kind not in {"source_code_line", "exception_message"} or not segment.raw_text:
-                continue
-            fragments = _segment_residual_fragments(segment.raw_text, segment.kind)
-            normalized_segment = _normalize_residual_text(segment.raw_text)
-            found = scan_overflow or bool(
-                normalized_segment
-                and normalized_segment in fragments
-                and normalized_segment in normalized_raw
-            )
-            if not found:
-                for path, candidate_value, is_key in decoded_strings:
-                    if is_key and candidate_value in _STRUCTURAL_JSON_KEYS:
-                        continue
-                    if (
-                        not is_key
-                        and path
-                        and path[-1] in safe_field_values
-                        and candidate_value in safe_field_values[path[-1]]
-                    ):
-                        continue
-                    normalized_value = _normalize_residual_text(candidate_value)
-                    if any(
-                        _residual_fragment_matches(fragment, normalized_value)
-                        for fragment in fragments
-                    ):
-                        found = True
-                        break
-            if found:
-                issues.append(
-                    IssueRef(
-                        code="traceback_source_code_residual",
-                        section="utility",
-                        severity="fail",
-                        source=source.source_id,
-                        record=segment.location.record,
-                        line=segment.location.line,
-                    )
-                )
-
-    # 1. Check the exact source count before expanding any compressed run.
-    if len(cand_frames) != scan.frame_count:
-        issues.append(
-            IssueRef(
-                code="traceback_frame_count_mismatch",
-                section="utility",
-                severity="fail",
-                source=source.source_id,
-            )
+    frames, exceptions = _trace_records(source_id, parsed_candidate.records, scan)
+    issues = list(
+        _residual_issues(
+            parsed,
+            parsed_candidate.raw_text,
+            whole_document=parsed_candidate.mapping_version == "external-bundle-v1",
         )
+    )
+    issues.extend(_frame_issues(source_id, scan, frames))
+    issues.extend(_exception_issues(source_id, scan.exceptions, exceptions, len(frames)))
+    counts = _check_exception_payloads(parsed, scan, frames, exceptions, allowed_modules, issues)
+    if exceptions and scan.exceptions:
+        if exceptions[-1].fields.get("exception_type") != scan.exceptions[-1].exception_type:
+            issues.append(exceptions[-1].failure("traceback_terminal_exception_changed"))
 
-    # 2. Compare ordered rows only when counts agree. A huge source repeat count
-    # with a small candidate fails above without allocating or iterating it.
-    fwd_file_map: dict[str, str] = {}
-    rev_file_map: dict[str, str] = {}
-    compared_frames = min(scan.frame_count, len(cand_frames))
-
-    def _iter_expected_frames():
-        for run in scan.frame_runs:
-            path_key = run.raw_path.replace("\\\\", "/").replace("\\", "/")
-            for offset in range(run.count):
-                yield (
-                    run.chain_index,
-                    run.first_frame_index + offset,
-                    run.line,
-                    run.function,
-                    path_key,
-                )
-
-    if len(cand_frames) == scan.frame_count:
-        for expected, candidate_frame in zip(_iter_expected_frames(), cand_frames):
-            chain_index, frame_index, line_number, function, source_file_key = expected
-            fields = candidate_frame.fields
-            if fields.get("chain_index") != chain_index:
-                issues.append(
-                    IssueRef(
-                        code="traceback_chain_index_changed",
-                        section="utility",
-                        severity="fail",
-                        source=candidate_frame.source,
-                        record=candidate_frame.record,
-                        line=candidate_frame.line_number,
-                    )
-                )
-            if fields.get("frame_index") != frame_index:
-                issues.append(
-                    IssueRef(
-                        code="traceback_frame_order_changed",
-                        section="utility",
-                        severity="fail",
-                        source=candidate_frame.source,
-                        record=candidate_frame.record,
-                        line=candidate_frame.line_number,
-                    )
-                )
-            cand_line = fields.get("line")
-            if type(cand_line) is not type(line_number) or cand_line != line_number:
-                issues.append(
-                    IssueRef(
-                        code="traceback_line_changed",
-                        section="utility",
-                        severity="fail",
-                        source=candidate_frame.source,
-                        record=candidate_frame.record,
-                        line=candidate_frame.line_number,
-                    )
-                )
-            if fields.get("function") != function:
-                issues.append(
-                    IssueRef(
-                        code="traceback_function_changed",
-                        section="utility",
-                        severity="fail",
-                        source=candidate_frame.source,
-                        record=candidate_frame.record,
-                        line=candidate_frame.line_number,
-                    )
-                )
-
-            if "code" in fields and fields.get("code") != "[REMOVED]":
-                issues.append(
-                    IssueRef(
-                        code="traceback_source_code_not_removed",
-                        section="utility",
-                        severity="fail",
-                        source=candidate_frame.source,
-                        record=candidate_frame.record,
-                        line=candidate_frame.line_number,
-                    )
-                )
-
-            candidate_file = fields.get("file")
-            candidate_file_id = fields.get("file_id")
-            source_basename = _source_basename(source_file_key)
-            identity_values = tuple(
-                fields[name] for name in ("file", "file_id") if name in fields
-            )
-            path_injected = any(
-                type(value) is not str or _contains_path_syntax(value)
-                for value in identity_values
-            )
-            aliases_conflict = (
-                type(candidate_file) is str
-                and type(candidate_file_id) is str
-                and candidate_file != candidate_file_id
-                and candidate_file != source_basename
-            )
-            if path_injected or aliases_conflict:
-                issues.append(
-                    IssueRef(
-                        code="traceback_file_identity_conflict",
-                        section="utility",
-                        severity="fail",
-                        source=candidate_frame.source,
-                        record=candidate_frame.record,
-                        line=candidate_frame.line_number,
-                    )
-                )
-
-            candidate_file_key = _candidate_file_identity(fields)
-            if candidate_file_key is None:
-                issues.append(
-                    IssueRef(
-                        code="traceback_file_identity_missing",
-                        section="utility",
-                        severity="fail",
-                        source=candidate_frame.source,
-                        record=candidate_frame.record,
-                        line=candidate_frame.line_number,
-                    )
-                )
-                continue
-            prior_candidate = fwd_file_map.get(source_file_key)
-            if prior_candidate is not None and prior_candidate != candidate_file_key:
-                issues.append(
-                    IssueRef(
-                        code="traceback_file_identity_split",
-                        section="utility",
-                        severity="fail",
-                        source=candidate_frame.source,
-                        record=candidate_frame.record,
-                        line=candidate_frame.line_number,
-                    )
-                )
-            prior_source = rev_file_map.get(candidate_file_key)
-            if prior_source is not None and prior_source != source_file_key:
-                issues.append(
-                    IssueRef(
-                        code="traceback_file_identity_merged",
-                        section="utility",
-                        severity="fail",
-                        source=candidate_frame.source,
-                        record=candidate_frame.record,
-                        line=candidate_frame.line_number,
-                    )
-                )
-            fwd_file_map.setdefault(source_file_key, candidate_file_key)
-            rev_file_map.setdefault(candidate_file_key, source_file_key)
-
-    # Candidate records must preserve the original frame and exception sequence
-    # as one stream. Grouped-per-kind comparisons can otherwise accept a frame
-    # moved behind its exception when record positions are renumbered.
-    candidate_cursor = 0
-    previous_frames = 0
-    order_changed = False
-    for exc_order, (_line, relation, chain_index) in enumerate(scan.exception_events):
-        # Source frame count at each exception is encoded by the independent
-        # scanner's count at that point, retained on the exception record.
-        frames_to_consume = max(0, scan.exceptions[exc_order].record_order - previous_frames)
-        previous_frames = scan.exceptions[exc_order].record_order
-        consumed = 0
-        while consumed < frames_to_consume:
-            if candidate_cursor >= len(candidate_trace_records):
-                order_changed = True
-                break
-            rec = candidate_trace_records[candidate_cursor]
-            if rec.kind != str(RecordKind.TRACEBACK_FRAME):
-                order_changed = True
-                break
-            candidate_cursor += 1
-            consumed += 1
-        if order_changed:
-            break
-        if candidate_cursor >= len(candidate_trace_records):
-            order_changed = True
-            break
-        exception_record = candidate_trace_records[candidate_cursor]
-        if (
-            exception_record.kind != str(RecordKind.TRACEBACK_EXCEPTION)
-            or exception_record.fields.get("chain_index") != chain_index
-            or exception_record.fields.get("relation") != relation
-        ):
-            order_changed = True
-            break
-        candidate_cursor += 1
-    if candidate_cursor != len(candidate_trace_records):
-        order_changed = True
-    if order_changed:
-        issues.append(
-            IssueRef(
-                code="traceback_record_order_changed",
-                section="utility",
-                severity="fail",
-                source=source.source_id,
-            )
-        )
-
-    # 3. Check full exception chain and terminal exception.
-    if len(cand_excs) != len(scan.exceptions):
-        issues.append(
-            IssueRef(
-                code="traceback_exception_count_mismatch",
-                section="utility",
-                severity="fail",
-                source=source.source_id,
-            )
-        )
-
-    scan_exc_by_chain = {exc.chain_index: exc for exc in scan.exceptions}
-    compared_excs = min(len(scan.exceptions), len(cand_excs))
-    for expected_exception, ce in zip(scan.exceptions, cand_excs):
-        f = ce.fields
-        diagnostic_line = scan_exc_by_chain.get(f.get("chain_index")).line if scan_exc_by_chain.get(f.get("chain_index")) is not None else None
-        if f.get("chain_index") != expected_exception.chain_index:
-            issues.append(
-                IssueRef(
-                    code="traceback_chain_index_changed",
-                    section="utility",
-                    severity="fail",
-                    source=ce.source,
-                    record=ce.record,
-                    line=diagnostic_line,
-                )
-            )
-        if f.get("relation") != expected_exception.relation:
-            issues.append(
-                IssueRef(
-                    code="traceback_exception_relation_changed",
-                    section="utility",
-                    severity="fail",
-                    source=ce.source,
-                    record=ce.record,
-                    line=diagnostic_line,
-                )
-            )
-        if f.get("exception_type") != expected_exception.exception_type:
-            issues.append(
-                IssueRef(
-                    code="traceback_exception_type_changed",
-                    section="utility",
-                    severity="fail",
-                    source=ce.source,
-                    record=ce.record,
-                    line=diagnostic_line,
-                )
-            )
-
-    missing_count = matched_count = extra_count = 0
-    if query is not None and query.kind is QueryKind.MISSING_MODULE:
-        legal_types = {"ModuleNotFoundError", "builtins.ModuleNotFoundError"}
-        def strict_name(message):
-            if message is None:
-                return None
-            match = re.fullmatch(r'''No module named (?:'([^']*)'|"([^"]*)")''', message.strip())
-            if match is None:
-                return None
-            name = match.group(1) if match.group(1) is not None else match.group(2)
-            return name if all(part.isidentifier() for part in name.split(".")) else None
-
-        expected_evidence = []
-        for exc in scan.exceptions:
-            name = strict_name(exc.message) if exc.exception_type in legal_types else None
-            expected_evidence.append((exc, name))
-        usable = [ (exc, name) for exc, name in expected_evidence if exc.exception_type in legal_types and name is not None and name in query.allowed_modules ]
-        evidence_invalid = (
-            not usable or scan.incomplete or scan.dangling_connector
-            or any(exc.exception_type in legal_types and (name is None or name not in query.allowed_modules) for exc, name in expected_evidence)
-            or not any(exc.exception_type in legal_types for exc, _ in expected_evidence)
-        )
-        if evidence_invalid:
-            issues.append(IssueRef(code="query_evidence_missing", section="utility", severity="review", source=source.source_id))
-
-        expected_counter = Counter(
-            (source.source_id, exc.chain_index, exc.relation, exc.exception_type, name)
-            for exc, name in usable
-        )
-        candidate_items = []
-        for ce in cand_excs:
-            fields = ce.fields
-            scan_exc = scan_exc_by_chain.get(fields.get("chain_index"))
-            diagnostic_line = scan_exc.line if scan_exc is not None else None
-            if fields.get("message") not in (None, "[REMOVED]"):
-                issues.append(IssueRef(code="traceback_message_not_removed", section="utility", severity="fail", source=ce.source, record=ce.record, line=diagnostic_line))
-            if "missing_module" in fields:
-                name = fields.get("missing_module")
-                legal_candidate = (
-                    fields.get("exception_type") in legal_types
-                    and fields.get("relation") in {"primary", "cause", "context"}
-                    and type(fields.get("chain_index")) is int
-                    and type(name) is str
-                )
-                candidate_items.append((ce, (ce.source, fields.get("chain_index"), fields.get("relation"), fields.get("exception_type"), name) if legal_candidate else None))
-            elif query.kind is not QueryKind.MISSING_MODULE:
-                continue
-        for frame in cand_frames:
-            if "missing_module" in frame.fields:
-                issues.append(
-                    IssueRef(code="missing_module_mismatch", section="utility", severity="fail", source=frame.source, record=frame.record, line=frame.line_number)
-                )
-        actual_counter = Counter(item for _ce, item in candidate_items if item is not None)
-        matched_count = sum((expected_counter & actual_counter).values())
-        missing_count = sum((expected_counter - actual_counter).values())
-        extra_count = sum(1 for _ce, item in candidate_items if item is None) + sum((actual_counter - expected_counter).values())
-        for ce, item in candidate_items:
-            if item is None or actual_counter[item] > expected_counter[item]:
-                candidate_scan_exc = scan_exc_by_chain.get(ce.fields.get("chain_index"))
-                candidate_line = candidate_scan_exc.line if candidate_scan_exc is not None else None
-                issues.append(IssueRef(code="missing_module_mismatch", section="utility", severity="fail", source=ce.source, record=ce.record, line=candidate_line))
-        for exc, name in usable:
-            matching = [ce for ce, item in candidate_items if item == (source.source_id, exc.chain_index, exc.relation, exc.exception_type, name)]
-            if len(matching) < expected_counter[(source.source_id, exc.chain_index, exc.relation, exc.exception_type, name)]:
-                matching_candidate = next(
-                    (c for c, item in candidate_items if item == (source.source_id, exc.chain_index, exc.relation, exc.exception_type, name)),
-                    None,
-                )
-                source_record = next((c.record for c in parsed_src.exceptions if c.chain_index == exc.chain_index), 1)
-                issues.append(IssueRef(code="missing_module_mismatch", section="utility", severity="fail", source=source.source_id, record=matching_candidate.record if matching_candidate is not None else source_record, line=exc.line))
-        seen_mismatch_locations = set()
-        deduplicated_issues = []
-        for issue in issues:
-            if issue.code != "missing_module_mismatch":
-                deduplicated_issues.append(issue)
-                continue
-            key = (issue.code, issue.source, issue.record, issue.line)
-            if key not in seen_mismatch_locations:
-                seen_mismatch_locations.add(key)
-                deduplicated_issues.append(issue)
-        issues = deduplicated_issues
-    else:
-        for ce in cand_excs:
-            scan_exc = scan_exc_by_chain.get(ce.fields.get("chain_index"))
-            diagnostic_line = scan_exc.line if scan_exc is not None else None
-            if "missing_module" in ce.fields:
-                issues.append(IssueRef(code="unauthorized_diagnostic_field", section="utility", severity="fail", source=ce.source, record=ce.record, line=diagnostic_line))
-            if ce.fields.get("message") not in (None, "[REMOVED]"):
-                issues.append(IssueRef(code="traceback_message_not_removed", section="utility", severity="fail", source=ce.source, record=ce.record, line=diagnostic_line))
-
-    if cand_excs and scan.exceptions:
-        if cand_excs[-1].fields.get("exception_type") != scan.exceptions[-1].exception_type:
-            issues.append(
-                IssueRef(
-                    code="traceback_terminal_exception_changed",
-                    section="utility",
-                    severity="fail",
-                    source=cand_excs[-1].source,
-                    record=cand_excs[-1].record,
-                    line=(scan_exc_by_chain.get(cand_excs[-1].fields.get("chain_index")).line if scan_exc_by_chain.get(cand_excs[-1].fields.get("chain_index")) is not None else None),
-                )
-            )
-
-    if any(i.severity == "error" for i in issues):
-        status = SectionStatus.ERROR
-        reason_codes = tuple(dict.fromkeys(i.code for i in issues))
-    elif any(i.severity == "fail" for i in issues):
-        status = SectionStatus.FAIL
-        reason_codes = tuple(dict.fromkeys(i.code for i in issues))
-    elif any(i.severity == "review" for i in issues):
-        status = SectionStatus.REVIEW
-        reason_codes = tuple(dict.fromkeys(i.code for i in issues))
-    elif (
-        parsed_src.status is not SectionStatus.PASS
-        or scan.dangling_connector
-        or scan.incomplete
-    ):
-        status = SectionStatus.REVIEW
-        codes = list(parsed_src.reason_codes)
-        if scan.dangling_connector:
-            codes.append("dangling_exception_connector")
-        if not codes:
-            codes.append("incomplete_source_traceback")
-        reason_codes = tuple(dict.fromkeys(codes))
-    else:
-        status = SectionStatus.PASS
-        reason_codes = ("traceback_chain_preserved",)
-
+    status, reasons = _verdict(parsed, scan, issues)
+    compared_frames = min(scan.frame_count, len(frames))
+    compared_exceptions = min(len(scan.exceptions), len(exceptions))
     return TracebackVerificationResult(
         section=SectionResult(
-            name="utility",
-            status=status,
-            reason_codes=reason_codes,
-            checked_count=compared_frames + compared_excs,
-            issue_count=len(issues),
+            "utility", status, reasons, compared_frames + compared_exceptions, len(issues),
         ),
         request_correlation_status=SectionStatus.NA,
         issues=tuple(issues),
         compared_frames=compared_frames,
-        compared_exceptions=compared_excs,
-        matched_count=matched_count,
-        missing_match_count=missing_count,
-        extra_match_count=extra_count,
+        compared_exceptions=compared_exceptions,
+        matched_count=counts.matched,
+        missing_match_count=counts.missing,
+        extra_match_count=counts.extra,
     )

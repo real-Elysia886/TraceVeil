@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import unittest
 
-from traceveil.v2.defense_rehearsal import run_offline_defense_rehearsal
+from tools.defense_rehearsal import run_offline_defense_rehearsal
 
 PROJECT = Path(__file__).resolve().parents[1]
 

@@ -8,13 +8,13 @@ import sys
 import tempfile
 import unittest
 
-from traceveil.v2.coldstart import (
+from tools.coldstart import (
     _isolated_env,
     _run_step,
     copy_public_tree,
     verify_clean_copy,
 )
-from traceveil.v2.manifest import scan_public_manifest
+from tools.manifest import scan_public_manifest
 
 PROJECT = Path(__file__).resolve().parents[1]
 

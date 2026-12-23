@@ -14,6 +14,15 @@ import sys
 
 
 PUBLIC_FILES = frozenset({
+    "tools/__init__.py", "tools/adoption_kit.py", "tools/bench_quality.py", "tools/bench_secrets.py",
+    "tools/coldstart.py", "tools/contest_checklist.py", "tools/contribution_ledger.py",
+    "tools/defense_rehearsal.py", "tools/desktop_build.py", "tools/final_acceptance.py",
+    "tools/manifest.py", "tools/offline_audit.py", "tools/package_audit.py", "tools/preflight_check.py",
+    "tools/repro_catalog.py", "tools/wheel_check.py", "scripts/ci_local.py", "scripts/build_v21_candidate.py",
+    "scripts/build_windows_desktop.py", "scripts/check_v21_perf.py", "scripts/compare_third_party.py",
+    "scripts/run_v21_experiment.py", "scripts/test_v21_tasks.py", "scripts/v21_tasks.py",
+    "src/traceveil/v2/data/report_examples/pass.json", "src/traceveil/v2/data/report_examples/fail.json",
+    "src/traceveil/v2/data/report_examples/review.json", "src/traceveil/v2/data/report_examples/error.json",
     "LICENSE", "README.md", "pyproject.toml", "scripts/v2_tasks.py",
     "docs/TraceVeil-v2-plan.zh-CN.md", "docs/v2/tasks-01-04.zh-CN.md",
     "docs/v2/tasks-05-09.zh-CN.md", "docs/v2/dual.zh-CN.md", "docs/v2/start.zh-CN.md",
@@ -57,7 +66,7 @@ def _allowed_directory(relative):
     parts = PurePosixPath(relative).parts
     if _blocked(parts):
         return False
-    if relative in {"src", "tests", "schemas", "examples", "scripts", "docs", "docs/v2"}:
+    if relative in {"src", "tests", "schemas", "examples", "scripts", "tools", "docs", "docs/v2"}:
         return True
     return len(parts) >= 2 and parts[:2] == ("src", "traceveil")
 

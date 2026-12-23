@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from traceveil.v2.contest_checklist import (
+from tools.contest_checklist import (
     ContestChecklistError,
     MilestoneSnapshot,
     PullRequestEvidence,

@@ -10,13 +10,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from traceveil.v2.manifest import allowed_public_path, link_rejection_reason, scan_public_manifest
+from tools.manifest import allowed_public_path, link_rejection_reason, scan_public_manifest
 
 
 PROJECT = Path(__file__).resolve().parents[1]
 ALLOWED = (
     "LICENSE", "README.md", "pyproject.toml", "src/traceveil/core.py",
-    "src/traceveil/v2/manifest.py", "src/traceveil/v2/data/case504/gateway.jsonl",
+    "src/traceveil/v2/service.py", "tools/manifest.py", "tools/bench_quality.py",
+    "src/traceveil/v2/data/report_examples/pass.json", "src/traceveil/v2/data/case504/gateway.jsonl",
     "src/traceveil/v2/data/demo_share_v1.md", "tests/test_demo.py",
     "schemas/request.json", "examples/demo.jsonl", "scripts/v2_tasks.py",
     "docs/TraceVeil-v2-plan.zh-CN.md", "docs/v2/tasks-01-04.zh-CN.md",
@@ -29,7 +30,7 @@ EXCLUDED = (
     "src/traceveil/__pycache__/core.pyc", "src/traceveil/private.log",
     "src/traceveil/unknown.json", "src/traceveil/v2/data/unknown.jsonl",
     "tests/.hidden.py", "tests/notes.txt", "tests/nested/test_private.py",
-    "scripts/unknown.py", "docs/v2/launcher.zh-CN.md",
+    "scripts/unknown.py", "tools/unknown.py", "tools/.hidden.py", "docs/v2/launcher.zh-CN.md",
 )
 
 
@@ -86,7 +87,7 @@ class PublicManifestTests(unittest.TestCase):
             self.assertNotIn(relative.split("/")[0], {".concord", ".codex", ".agents", "collaboration",
                                                       "artifacts", "research", "dist", "build"})
             return real_scandir(path)
-        with patch("traceveil.v2.manifest.os.scandir", side_effect=guarded_scandir):
+        with patch("tools.manifest.os.scandir", side_effect=guarded_scandir):
             result = scan_public_manifest(self.root)
         self.assertEqual(result["included"], sorted(ALLOWED))
         excluded = {item["path"] for item in result["excluded"]}
@@ -124,7 +125,7 @@ class PublicManifestTests(unittest.TestCase):
 
     def test_default_link_detection_rejects_outside_inside_and_unresolved_links(self):
         path = self.root / "src/traceveil/core.py"
-        with patch("traceveil.v2.manifest._is_link", return_value=True):
+        with patch("tools.manifest._is_link", return_value=True):
             with patch.object(Path, "resolve", return_value=self.container / "outside.py"):
                 self.assertEqual(link_rejection_reason(path, self.root), "link_outside_root")
             with patch.object(Path, "resolve", return_value=self.root / "README.md"):
@@ -146,7 +147,7 @@ class PublicManifestTests(unittest.TestCase):
             if Path(path) == self.root / "tests":
                 raise PermissionError("SYNTHETIC_PRIVATE_ERROR")
             return real_scandir(path)
-        with patch("traceveil.v2.manifest.os.scandir", side_effect=blocked):
+        with patch("tools.manifest.os.scandir", side_effect=blocked):
             result = scan_public_manifest(self.root)
         self.assertFalse(result["complete"])
         self.assertIn({"path": "tests/", "reason": "unreadable_directory"}, result["excluded"])
@@ -154,8 +155,8 @@ class PublicManifestTests(unittest.TestCase):
 
     def test_module_command_is_local_read_only_and_deterministic(self):
         before = self.fingerprint()
-        environment = dict(os.environ, PYTHONPATH=str(PROJECT / "src"), PYTHONDONTWRITEBYTECODE="1")
-        command = [sys.executable, "-m", "traceveil.v2.manifest", str(self.root)]
+        environment = dict(os.environ, PYTHONPATH=str(PROJECT), PYTHONDONTWRITEBYTECODE="1")
+        command = [sys.executable, "-m", "tools.manifest", str(self.root)]
         result = subprocess.run(command, cwd=self.container, env=environment, capture_output=True,
                                 text=True, encoding="utf-8", timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)

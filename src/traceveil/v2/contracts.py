@@ -13,15 +13,17 @@ Design invariants:
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 import json
 import math
 import re
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from ..core import TraceVeilError
+from .report_extensions import ExtensionValidationError, validate_report_extensions
 
 # ---------------------------------------------------------------------------
 # Version table and V2 hard boundaries (never alter 0.1.0 legacy limits)
@@ -56,7 +58,7 @@ VERSION_TABLE: Mapping[str, Mapping[str, Any]] = MappingProxyType(
                 "format": SHARE_FORMAT,
                 "schema_version": CONTRACT_SCHEMA_VERSION,
                 "supported_versions": (1,),
-                "supported_versions_by_format": {SHARE_FORMAT: (1,), SHARE_FORMAT_V2: (2,)},
+                "supported_versions_by_format": MappingProxyType({SHARE_FORMAT: (1,), SHARE_FORMAT_V2: (2,)}),
                 "formats": (SHARE_FORMAT, SHARE_FORMAT_V2),
                 "envelopes": ("markdown", "jsonl"),
                 "status": "active",
@@ -67,7 +69,7 @@ VERSION_TABLE: Mapping[str, Mapping[str, Any]] = MappingProxyType(
                 "format": REPORT_FORMAT,
                 "schema_version": CONTRACT_SCHEMA_VERSION,
                 "supported_versions": (1,),
-                "supported_versions_by_format": {REPORT_FORMAT: (1,), REPORT_FORMAT_V2: (2,)},
+                "supported_versions_by_format": MappingProxyType({REPORT_FORMAT: (1,), REPORT_FORMAT_V2: (2,)}),
                 "formats": (REPORT_FORMAT_V2,),
                 "status": "active",
             }
@@ -90,9 +92,11 @@ _FENCE_OPEN_RE = re.compile(r"^(`{3,})jsonl$")
 _FENCE_CLOSE_RE = re.compile(r"^(`{3,})$")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 
-ALLOWED_MODES: frozenset[str] = frozenset({"scan", "prepare", "audit", "demo"})
-ALLOWED_SECTIONS: frozenset[str] = frozenset({"privacy", "utility", "coverage"})
-ALLOWED_ISSUE_SECTIONS: frozenset[str] = frozenset({"privacy", "utility", "coverage", "system"})
+PUBLIC_REPORT_MODES = frozenset({"scan", "prepare", "audit"})
+ALLOWED_MODES = PUBLIC_REPORT_MODES | {"demo"}
+REPORT_SECTION_NAMES = ("privacy", "utility", "coverage")
+ALLOWED_SECTIONS = frozenset(REPORT_SECTION_NAMES)
+ALLOWED_ISSUE_SECTIONS = ALLOWED_SECTIONS | {"system"}
 ALLOWED_SEVERITIES: frozenset[str] = frozenset({"error", "fail", "review", "info"})
 
 
@@ -137,6 +141,16 @@ class RecordKind(StrEnum):
     TRACEBACK_EXCEPTION = "traceback_exception"
     TERMINAL_LINE = "terminal_line"
     UNCOVERED_SEGMENT = "uncovered_segment"
+
+
+def request_record_kind(fields: Mapping[str, Any]) -> RecordKind:
+    if "event" in fields or "line" in fields:
+        return RecordKind.REQUEST_APP
+    if "file" in fields or "file_id" in fields:
+        return RecordKind.REQUEST_RECORD
+    if "status" in fields:
+        return RecordKind.REQUEST_GATEWAY
+    return RecordKind.REQUEST_RECORD
 
 
 class QueryKind(StrEnum):
@@ -357,87 +371,126 @@ def _require_utf8_str(value: Any, *, code: str = "invalid_string") -> str:
 
 
 def _require_regex(value: Any, pattern: re.Pattern[str], *, code: str) -> str:
-    text = _require_utf8_str(value, code=code)
-    if not pattern.fullmatch(text):
+    # All token patterns allow only ASCII. Check Unicode separately on failure
+    # to keep invalid Unicode distinct from an invalid token.
+    if type(value) is str and pattern.fullmatch(value):
+        return value
+    _require_utf8_str(value, code=code)
+    raise ContractError(code)
+
+
+def _require_fields(
+    data: Any,
+    required: set[str] | frozenset[str],
+    *,
+    code: str,
+    optional: set[str] | frozenset[str] = frozenset(),
+) -> None:
+    if type(data) is not dict:
         raise ContractError(code)
-    return text
+    if not required.issubset(data):
+        raise ContractError("missing_required_field")
+    if not data.keys() <= (required | optional):
+        raise ContractError("unexpected_field")
 
 
-def _freeze_json_value(value: Any, *, code: str = "invalid_field_value") -> Any:
+def _is_mapping(value: Any) -> bool:
+    # Record construction and serialization almost always see these two types.
+    return type(value) is dict or type(value) is MappingProxyType or isinstance(value, Mapping)
+
+
+def _freeze_json_value(value: Any) -> Any:
     if value is None or type(value) in (bool, int):
         return value
+    if type(value) is str:
+        return _require_utf8_str(value, code="invalid_field_value")
     if type(value) is float:
         if not math.isfinite(value):
             raise ContractError("nonfinite_json_number")
         return value
-    if type(value) is str:
-        return _require_utf8_str(value, code=code)
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json_value(v, code=code) for v in value)
-    if type(value) is dict or type(value) is MappingProxyType or isinstance(value, Mapping):
-        frozen: dict[str, Any] = {}
-        for k, v in value.items():
-            key = _require_utf8_str(k, code="invalid_json_key")
-            if v is None or type(v) in (bool, int):
-                frozen[key] = v
-            elif type(v) is str:
-                frozen[key] = _require_utf8_str(v, code=code)
-            elif type(v) is float:
-                if not math.isfinite(v):
-                    raise ContractError("nonfinite_json_number")
-                frozen[key] = v
-            else:
-                frozen[key] = _freeze_json_value(v, code=code)
-        return MappingProxyType(frozen)
-    raise ContractError(code)
+    # Use one stack frame per container, including on Python 3.11.
+    try:
+        if _is_mapping(value):
+            frozen: dict[str, Any] = {}
+            for key, item in value.items():
+                key = _require_utf8_str(key, code="invalid_json_key")
+                frozen[key] = _freeze_json_value(item)
+            return MappingProxyType(frozen)
+        if isinstance(value, (list, tuple)):
+            items = []
+            for item in value:
+                items.append(_freeze_json_value(item))
+            return tuple(items)
+    except RecursionError:
+        raise ContractError("input_too_deep") from None
+    raise ContractError("invalid_field_value")
 
 
-def _thaw_json_value(value: Any) -> Any:
+def thaw_json_value(value: Any) -> Any:
     if value is None or type(value) in (str, int, bool, float):
         return value
-    if type(value) is tuple:
-        return [_thaw_json_value(v) for v in value]
-    if type(value) is MappingProxyType or type(value) is dict or isinstance(value, Mapping):
-        return {k: _thaw_json_value(v) for k, v in value.items()}
     if isinstance(value, tuple):
-        return [_thaw_json_value(v) for v in value]
+        return [thaw_json_value(v) for v in value]
+    if _is_mapping(value):
+        return {k: thaw_json_value(v) for k, v in value.items()}
     return value
 
 
-def _strict_json_loads(text: str) -> Any:
-    def _no_duplicate_pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for name, val in items:
-            if name in result:
-                raise ContractError("duplicate_json_key")
-            result[name] = val
-        return result
+def _unique_pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for name, value in items:
+        if name in result:
+            raise ContractError("duplicate_json_key")
+        result[name] = value
+    return result
 
-    def _reject_nonfinite(_token: str) -> Any:
+
+def _finite_number(token: str) -> float:
+    # parse_constant handles NaN/Infinity, parse_float also covers 1e999.
+    value = float(token)
+    if not math.isfinite(value):
         raise ContractError("nonfinite_json_number")
+    return value
 
+
+def strict_json_loads(text: str) -> Any:
+    """Decode JSON syntax only. Each caller checks its own schema and alignment."""
     try:
-        return json.loads(
-            text,
-            object_pairs_hook=_no_duplicate_pairs,
-            parse_constant=_reject_nonfinite,
+        text.encode("utf-8")
+        value = json.loads(
+            text, object_pairs_hook=_unique_pairs, parse_constant=_finite_number, parse_float=_finite_number,
         )
+        # The decoder accepts lone surrogate escapes. Check keys and values,
+        # including unrecognized metadata that never enters a frozen record.
+        if "\\ud" in text or "\\uD" in text:
+            json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return value
     except ContractError:
         raise
+    except UnicodeError:
+        raise ContractError("invalid_unicode") from None
     except RecursionError:
         raise ContractError("input_too_deep") from None
     except (ValueError, OverflowError):
         raise ContractError("invalid_json") from None
 
 
+def parse_json_object(text: str) -> dict[str, Any]:
+    value = strict_json_loads(text)
+    if type(value) is not dict:
+        raise ContractError("record_not_object")
+    return value
+
+
 def validate_version(area: str, fmt: str, version: int) -> None:
     """Validate format identifier and integer schema version against VERSION_TABLE."""
-    spec = VERSION_TABLE.get(area)
+    spec = VERSION_TABLE.get(area) if type(area) is str else None
     if spec is None:
         raise ContractError("unknown_contract_area")
     if type(fmt) is not str or (fmt != spec["format"] and fmt not in spec.get("formats", ())):
         raise ContractError("unsupported_format")
-    if type(version) is not int or version not in spec.get("supported_versions_by_format", {}).get(fmt, spec["supported_versions"]):
+    versions = spec.get("supported_versions_by_format", {}).get(fmt, spec["supported_versions"])
+    if type(version) is not int or version not in versions:
         raise ContractError("unsupported_version")
 
 
@@ -445,15 +498,19 @@ def compute_exit_code(
     privacy: SectionStatus,
     utility: SectionStatus,
     coverage: SectionStatus,
+    *,
+    metrics: CoverageMetrics | None = None,
 ) -> ExitCode:
     """Compute canonical exit code with priority 2 error > 1 fail > 3 review > 0 pass.
 
-    All-``na`` is never allowed to pass and yields ``ExitCode.REVIEW`` (3).
+    All-``na`` and reports with missing or incomplete evidence cannot pass.
     """
     statuses = (privacy, utility, coverage)
     for status in statuses:
         if not isinstance(status, SectionStatus):
             raise ContractError("invalid_section_status")
+    if metrics is not None and not isinstance(metrics, CoverageMetrics):
+        raise ContractError("invalid_coverage_metrics")
     if SectionStatus.ERROR in statuses:
         return ExitCode.ERROR
     if SectionStatus.FAIL in statuses:
@@ -461,6 +518,10 @@ def compute_exit_code(
     if SectionStatus.REVIEW in statuses:
         return ExitCode.REVIEW
     if all(status is SectionStatus.NA for status in statuses):
+        return ExitCode.REVIEW
+    if metrics is not None and (
+        metrics.uncovered_segments or not metrics.source_count or not metrics.parsed_records
+    ):
         return ExitCode.REVIEW
     return ExitCode.PASS
 
@@ -480,20 +541,14 @@ class TextSpan:
     raw_end: int | None = None
 
     def __post_init__(self) -> None:
-        if type(self.start) is not int or self.start < 0:
+        if type(self.start) is not int or type(self.end) is not int or not 0 <= self.start < self.end:
             raise ContractError("invalid_span")
-        if type(self.end) is not int or self.end < 1:
-            raise ContractError("invalid_span")
-        if self.end <= self.start:
-            raise ContractError("invalid_span")
-        if (self.raw_start is None) != (self.raw_end is None):
-            raise ContractError("invalid_span")
-        if self.raw_start is not None and self.raw_end is not None:
-            if type(self.raw_start) is not int or self.raw_start < 0:
-                raise ContractError("invalid_span")
-            if type(self.raw_end) is not int or self.raw_end < 1:
-                raise ContractError("invalid_span")
-            if self.raw_end <= self.raw_start:
+        if self.raw_start is not None or self.raw_end is not None:
+            if (
+                type(self.raw_start) is not int
+                or type(self.raw_end) is not int
+                or not 0 <= self.raw_start < self.raw_end
+            ):
                 raise ContractError("invalid_span")
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -507,8 +562,9 @@ class TextSpan:
     def from_dict(cls, data: Any) -> TextSpan:
         if type(data) is not dict:
             raise ContractError("invalid_span")
-        allowed = {"start", "end", "raw_start", "raw_end"}
-        if set(data) - allowed or "start" not in data or "end" not in data:
+        if data.keys() not in ({"start", "end"}, {"start", "end", "raw_start", "raw_end"}):
+            raise ContractError("invalid_span")
+        if "raw_start" in data and data["raw_start"] is None:
             raise ContractError("invalid_span")
         return cls(
             start=data["start"],
@@ -609,6 +665,19 @@ class Source:
         }
 
 
+def infer_source_profile(sources: Sequence[Source]) -> str:
+    if not sources:
+        return "mixed"
+    kinds = {src.declared_kind for src in sources}
+    if kinds == {InputKind.REQUEST_JSONL}:
+        return "request"
+    if kinds == {InputKind.PYTHON_TRACEBACK}:
+        return "traceback"
+    if kinds <= {InputKind.TERMINAL_TEXT, InputKind.UNKNOWN}:
+        return "terminal"
+    return "mixed"
+
+
 def validate_source_batch(
     sources: Sequence[Source],
     *,
@@ -642,14 +711,13 @@ def validate_source_batch(
     overhead = len(encoded_question) + len(encoded_title)
     if overhead > MAX_TOTAL_INPUT_BYTES:
         raise ContractError("input_limit_exceeded")
-    expected_ids = list(range(1, len(sources) + 1))
-    actual_ids: list[int] = []
     total = overhead
-    checked: list[Source] = []
-    for source in sources:
+    checked = tuple(sources)
+    for expected_id, source in enumerate(checked, 1):
         if not isinstance(source, Source):
             raise ContractError("invalid_sources")
-        actual_ids.append(source.source_id)
+        if source.source_id != expected_id:
+            raise ContractError("invalid_source_positions")
         if type(source.raw_text) is not str or type(source.raw_bytes) is not bytes:
             raise ContractError("invalid_source_bytes", source=source.source_id)
         try:
@@ -666,10 +734,7 @@ def validate_source_batch(
         total += len(source.raw_bytes)
         if total > MAX_TOTAL_INPUT_BYTES:
             raise ContractError("input_limit_exceeded", source=source.source_id)
-        checked.append(source)
-    if actual_ids != expected_ids:
-        raise ContractError("invalid_source_positions")
-    return tuple(checked)
+    return checked
 
 
 @dataclass(frozen=True, slots=True)
@@ -692,25 +757,11 @@ class Record:
                 source=self.location.source,
                 record_index=self.location.record,
             )
-        if type(self.raw_text) is not str:
-            raise ContractError("invalid_record_text")
-        if not self.raw_text.isascii():
-            try:
-                self.raw_text.encode("utf-8")
-            except UnicodeError:
-                raise ContractError("invalid_unicode") from None
-        if (
-            type(self.raw_fields) is not dict
-            and type(self.raw_fields) is not MappingProxyType
-            and not isinstance(self.raw_fields, Mapping)
-        ):
+        _require_utf8_str(self.raw_text, code="invalid_record_text")
+        if not _is_mapping(self.raw_fields):
             raise ContractError("invalid_raw_fields")
         object.__setattr__(self, "raw_fields", _freeze_json_value(self.raw_fields))
-        if (
-            type(self.public_fields) is not dict
-            and type(self.public_fields) is not MappingProxyType
-            and not isinstance(self.public_fields, Mapping)
-        ):
+        if not _is_mapping(self.public_fields):
             raise ContractError("invalid_public_fields")
         validated = _validate_share_fields(
             self.kind,
@@ -719,11 +770,7 @@ class Record:
             record_index=self.location.record,
         )
         object.__setattr__(self, "public_fields", validated)
-        if (
-            type(self.resolved_fields) is not dict
-            and type(self.resolved_fields) is not MappingProxyType
-            and not isinstance(self.resolved_fields, Mapping)
-        ):
+        if not _is_mapping(self.resolved_fields):
             raise ContractError("invalid_resolved_fields")
         object.__setattr__(self, "resolved_fields", _freeze_json_value(self.resolved_fields))
 
@@ -732,7 +779,7 @@ class Record:
             "source": self.location.source,
             "record": self.location.record,
             "kind": str(self.kind),
-            "fields": _thaw_json_value(self.public_fields),
+            "fields": thaw_json_value(self.public_fields),
         }
 
 
@@ -752,66 +799,24 @@ class Finding:
     internal_note: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        if type(self.finding_id) is not str:
-            raise ContractError("invalid_finding_id")
-        if not self.finding_id.isascii():
-            try:
-                self.finding_id.encode("utf-8")
-            except UnicodeError:
-                raise ContractError("invalid_unicode") from None
-        if _SAFE_TOKEN_RE.fullmatch(self.finding_id) is None:
-            raise ContractError("invalid_finding_id")
+        _require_regex(self.finding_id, _SAFE_TOKEN_RE, code="invalid_finding_id")
         if not isinstance(self.location, Location):
             raise ContractError("invalid_position")
         if not isinstance(self.category, FindingCategory):
             raise ContractError("invalid_finding_category")
-        if type(self.rule_id) is not str:
-            raise ContractError("invalid_rule_id")
-        if not self.rule_id.isascii():
-            try:
-                self.rule_id.encode("utf-8")
-            except UnicodeError:
-                raise ContractError("invalid_unicode") from None
-        if _SAFE_TOKEN_RE.fullmatch(self.rule_id) is None:
-            raise ContractError("invalid_rule_id")
+        _require_regex(self.rule_id, _SAFE_TOKEN_RE, code="invalid_rule_id")
         if not isinstance(self.confidence, ConfidenceStatus):
             raise ContractError("invalid_confidence_status")
         if not isinstance(self.suggested_action, PolicyAction):
             raise ContractError("invalid_policy_action")
         if self.scope is not None:
-            if type(self.scope) is not str:
-                raise ContractError("invalid_scope")
-            if not self.scope.isascii():
-                try:
-                    self.scope.encode("utf-8")
-                except UnicodeError:
-                    raise ContractError("invalid_unicode") from None
-            if _SAFE_TOKEN_RE.fullmatch(self.scope) is None:
-                raise ContractError("invalid_scope")
+            _require_regex(self.scope, _SAFE_TOKEN_RE, code="invalid_scope")
         if self.matched_text is not None:
-            if type(self.matched_text) is not str:
-                raise ContractError("invalid_matched_text")
-            if not self.matched_text.isascii():
-                try:
-                    self.matched_text.encode("utf-8")
-                except UnicodeError:
-                    raise ContractError("invalid_unicode") from None
+            _require_utf8_str(self.matched_text, code="invalid_matched_text")
         if self.raw_field_name is not None:
-            if type(self.raw_field_name) is not str:
-                raise ContractError("invalid_raw_field_name")
-            if not self.raw_field_name.isascii():
-                try:
-                    self.raw_field_name.encode("utf-8")
-                except UnicodeError:
-                    raise ContractError("invalid_unicode") from None
+            _require_utf8_str(self.raw_field_name, code="invalid_raw_field_name")
         if self.internal_note is not None:
-            if type(self.internal_note) is not str:
-                raise ContractError("invalid_internal_note")
-            if not self.internal_note.isascii():
-                try:
-                    self.internal_note.encode("utf-8")
-                except UnicodeError:
-                    raise ContractError("invalid_unicode") from None
+            _require_utf8_str(self.internal_note, code="invalid_internal_note")
 
     def to_public_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -842,15 +847,7 @@ class Decision:
     replacement_value: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        if type(self.decision_id) is not str:
-            raise ContractError("invalid_decision_id")
-        if not self.decision_id.isascii():
-            try:
-                self.decision_id.encode("utf-8")
-            except UnicodeError:
-                raise ContractError("invalid_unicode") from None
-        if _SAFE_TOKEN_RE.fullmatch(self.decision_id) is None:
-            raise ContractError("invalid_decision_id")
+        _require_regex(self.decision_id, _SAFE_TOKEN_RE, code="invalid_decision_id")
         if not isinstance(self.location, Location):
             raise ContractError("invalid_position")
         if not isinstance(self.action, PolicyAction):
@@ -859,37 +856,14 @@ class Decision:
             raise ContractError("invalid_finding_category")
         if not isinstance(self.rule_ids, tuple) or not self.rule_ids:
             raise ContractError("invalid_rule_ids")
-        for rid in self.rule_ids:
-            if type(rid) is not str:
-                raise ContractError("invalid_rule_id")
-            if not rid.isascii():
-                try:
-                    rid.encode("utf-8")
-                except UnicodeError:
-                    raise ContractError("invalid_unicode") from None
-            if _SAFE_TOKEN_RE.fullmatch(rid) is None:
-                raise ContractError("invalid_rule_id")
-        if type(self.reason_code) is not str:
-            raise ContractError("invalid_reason_code")
-        if not self.reason_code.isascii():
-            try:
-                self.reason_code.encode("utf-8")
-            except UnicodeError:
-                raise ContractError("invalid_unicode") from None
-        if _SAFE_CODE_RE.fullmatch(self.reason_code) is None:
-            raise ContractError("invalid_reason_code")
-        if type(self.manual) is not bool:
-            raise ContractError("invalid_manual_flag")
+        for rule_id in self.rule_ids:
+            _require_regex(rule_id, _SAFE_TOKEN_RE, code="invalid_rule_id")
+        _require_regex(self.reason_code, _SAFE_CODE_RE, code="invalid_reason_code")
+        _require_strict_bool(self.manual, code="invalid_manual_flag")
         if self.original_value is not None:
             object.__setattr__(self, "original_value", _freeze_json_value(self.original_value))
         if self.replacement_value is not None:
-            if type(self.replacement_value) is not str:
-                raise ContractError("invalid_replacement_value")
-            if not self.replacement_value.isascii():
-                try:
-                    self.replacement_value.encode("utf-8")
-                except UnicodeError:
-                    raise ContractError("invalid_unicode") from None
+            _require_utf8_str(self.replacement_value, code="invalid_replacement_value")
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -915,12 +889,6 @@ def _validate_share_fields(
     source: int | None = None,
     record_index: int | None = None,
 ) -> Mapping[str, Any]:
-    if (
-        type(fields) is not dict
-        and type(fields) is not MappingProxyType
-        and not isinstance(fields, Mapping)
-    ):
-        raise ContractError("invalid_record_fields", source=source, record_index=record_index)
     allowed_spec = ALLOWED_RECORD_FIELDS[kind]
     frozen: dict[str, Any] = {}
     for key, value in fields.items():
@@ -977,15 +945,10 @@ class ShareHeader:
 
     @classmethod
     def from_dict(cls, data: Any) -> ShareHeader:
-        if type(data) is not dict:
-            raise ContractError("invalid_share_header")
-        required = {"format", "version", "profile", "question"}
-        optional = {"synthetic_demo"}
-        keys = set(data)
-        if required - keys:
-            raise ContractError("missing_required_field")
-        if keys - (required | optional):
-            raise ContractError("unexpected_field")
+        _require_fields(
+            data, {"format", "version", "profile", "question"},
+            optional={"synthetic_demo"}, code="invalid_share_header",
+        )
         return cls(
             format=data["format"],
             version=data["version"],
@@ -1017,6 +980,8 @@ class ShareRecord:
                 source=self.source,
                 record_index=self.record,
             )
+        if not _is_mapping(self.fields):
+            raise ContractError("invalid_record_fields", source=self.source, record_index=self.record)
         validated = _validate_share_fields(
             self.kind,
             self.fields,
@@ -1040,19 +1005,12 @@ class ShareRecord:
             "source": self.source,
             "record": self.record,
             "kind": str(self.kind),
-            "fields": _thaw_json_value(self.fields),
+            "fields": thaw_json_value(self.fields),
         }
 
     @classmethod
     def from_dict(cls, data: Any) -> ShareRecord:
-        if type(data) is not dict:
-            raise ContractError("invalid_share_record")
-        required = {"source", "record", "kind", "fields"}
-        keys = set(data)
-        if required - keys:
-            raise ContractError("missing_required_field")
-        if keys - required:
-            raise ContractError("unexpected_field")
+        _require_fields(data, {"source", "record", "kind", "fields"}, code="invalid_share_record")
         raw_kind = data["kind"]
         if type(raw_kind) is not str:
             raise ContractError("invalid_record_kind")
@@ -1185,7 +1143,7 @@ def serialize_candidate(
     )
 
 
-def _extract_markdown_jsonl(text: str) -> list[str]:
+def _extract_markdown_jsonl(text: str) -> tuple[str, list[str]]:
     if "\r" in text:
         # Normalize CRLF only for envelope scanning while preserving strict structure.
         lines = text.replace("\r\n", "\n").split("\n")
@@ -1216,7 +1174,7 @@ def _extract_markdown_jsonl(text: str) -> list[str]:
     inner = lines[3:close_index]
     if len(inner) < 2:
         raise ContractError("empty_candidate_records")
-    return inner
+    return lines[0], inner
 
 
 def parse_candidate_bytes(
@@ -1245,8 +1203,9 @@ def parse_candidate_bytes(
             raise ContractError("invalid_envelope_format")
         detected = expected_format
 
+    title = None
     if detected is EnvelopeFormat.MARKDOWN:
-        json_lines = _extract_markdown_jsonl(text)
+        title, json_lines = _extract_markdown_jsonl(text)
     else:
         normalized = text.replace("\r\n", "\n")
         json_lines = normalized.split("\n")
@@ -1255,17 +1214,15 @@ def parse_candidate_bytes(
         if len(json_lines) < 2:
             raise ContractError("empty_candidate_records")
 
-    header_obj = _strict_json_loads(json_lines[0])
+    header_obj = strict_json_loads(json_lines[0])
     header = ShareHeader.from_dict(header_obj)
-    if detected is EnvelopeFormat.MARKDOWN:
-        title = text.splitlines()[0] if text.splitlines() else ""
-        if title != f"# TraceVeil Share ({header.format})":
-            raise ContractError("format_title_mismatch")
+    if title is not None and title != f"# TraceVeil Share ({header.format})":
+        raise ContractError("format_title_mismatch")
     parsed_records: list[ShareRecord] = []
     for line in json_lines[1:]:
         if not line:
             raise ContractError("invalid_json")
-        record_obj = _strict_json_loads(line)
+        record_obj = strict_json_loads(line)
         parsed_records.append(ShareRecord.from_dict(record_obj))
 
     return Candidate(
@@ -1279,6 +1236,20 @@ def parse_candidate_bytes(
 # ---------------------------------------------------------------------------
 # Public local diagnostic report contracts
 # ---------------------------------------------------------------------------
+
+REQUIRED_REPORT_KEYS = frozenset({
+    "format", "version", "mode", "profile", "exit_code", "sections", "metrics",
+    "issue_count", "limited", "issues", "synthetic_demo",
+})
+OPTIONAL_REPORT_KEYS = frozenset({"extensions"})
+REQUIRED_SECTION_KEYS = frozenset({"name", "status", "reason_codes", "checked_count", "issue_count"})
+REQUIRED_ISSUE_KEYS = frozenset({"code", "section", "severity"})
+OPTIONAL_ISSUE_KEYS = frozenset({"source", "record", "line", "span", "category", "rule_id"})
+METRIC_NAMES = (
+    "source_count", "parsed_records", "effective_entities", "comparable_links",
+    "uncovered_segments", "applicable_queries",
+)
+REQUIRED_METRIC_KEYS = frozenset(METRIC_NAMES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1294,19 +1265,18 @@ class IssueRef:
     span: TextSpan | None = None
     category: FindingCategory | None = None
     rule_id: str | None = None
+    # A JSON null and an omitted optional key both read as None in Python.
+    _null_fields: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_regex(self.code, _SAFE_CODE_RE, code="invalid_issue_code")
-        if self.section not in ALLOWED_ISSUE_SECTIONS:
+        if type(self.section) is not str or self.section not in ALLOWED_ISSUE_SECTIONS:
             raise ContractError("invalid_issue_section")
-        if self.severity not in ALLOWED_SEVERITIES:
+        if type(self.severity) is not str or self.severity not in ALLOWED_SEVERITIES:
             raise ContractError("invalid_issue_severity")
-        if self.source is not None:
-            _require_strict_int(self.source, minimum=1, code="invalid_position")
-        if self.record is not None:
-            _require_strict_int(self.record, minimum=1, code="invalid_position")
-        if self.line is not None:
-            _require_strict_int(self.line, minimum=1, code="invalid_position")
+        for coordinate in (self.source, self.record, self.line):
+            if coordinate is not None:
+                _require_strict_int(coordinate, minimum=1, code="invalid_position")
         if self.span is not None and not isinstance(self.span, TextSpan):
             raise ContractError("invalid_span")
         if self.category is not None and not isinstance(self.category, FindingCategory):
@@ -1332,30 +1302,24 @@ class IssueRef:
             out["category"] = str(self.category)
         if self.rule_id is not None:
             out["rule_id"] = self.rule_id
+        for key in self._null_fields:
+            out[key] = None
         return out
 
     @classmethod
     def from_dict(cls, data: Any) -> IssueRef:
-        if type(data) is not dict:
-            raise ContractError("invalid_issue")
-        required = {"code", "section", "severity"}
-        optional = {"source", "record", "line", "span", "category", "rule_id"}
-        keys = set(data)
-        if required - keys:
-            raise ContractError("missing_required_field")
-        if keys - (required | optional):
-            raise ContractError("unexpected_field")
-        span = TextSpan.from_dict(data["span"]) if "span" in data else None
+        _require_fields(data, REQUIRED_ISSUE_KEYS, optional=OPTIONAL_ISSUE_KEYS, code="invalid_issue")
+        span = TextSpan.from_dict(data["span"]) if data.get("span") is not None else None
         category = None
-        if "category" in data:
-            raw_cat = data["category"]
+        raw_cat = data.get("category")
+        if raw_cat is not None:
             if type(raw_cat) is not str:
                 raise ContractError("invalid_finding_category")
             try:
                 category = FindingCategory(raw_cat)
             except ValueError:
                 raise ContractError("invalid_finding_category") from None
-        return cls(
+        issue = cls(
             code=data["code"],
             section=data["section"],
             severity=data["severity"],
@@ -1366,6 +1330,10 @@ class IssueRef:
             category=category,
             rule_id=data.get("rule_id"),
         )
+        null_fields = tuple(key for key, value in data.items() if value is None)
+        if null_fields:
+            object.__setattr__(issue, "_null_fields", null_fields)
+        return issue
 
 
 @dataclass(frozen=True, slots=True)
@@ -1379,7 +1347,7 @@ class SectionResult:
     issue_count: int = 0
 
     def __post_init__(self) -> None:
-        if self.name not in ALLOWED_SECTIONS:
+        if type(self.name) is not str or self.name not in ALLOWED_SECTIONS:
             raise ContractError("invalid_section_name")
         if not isinstance(self.status, SectionStatus):
             raise ContractError("invalid_section_status")
@@ -1401,14 +1369,7 @@ class SectionResult:
 
     @classmethod
     def from_dict(cls, data: Any, *, expected_name: str | None = None) -> SectionResult:
-        if type(data) is not dict:
-            raise ContractError("invalid_section_result")
-        required = {"name", "status", "reason_codes", "checked_count", "issue_count"}
-        keys = set(data)
-        if required - keys:
-            raise ContractError("missing_required_field")
-        if keys - required:
-            raise ContractError("unexpected_field")
+        _require_fields(data, REQUIRED_SECTION_KEYS, code="invalid_section_result")
         if expected_name is not None and data["name"] != expected_name:
             raise ContractError("invalid_section_name")
         raw_status = data["status"]
@@ -1442,44 +1403,46 @@ class CoverageMetrics:
     applicable_queries: int
 
     def __post_init__(self) -> None:
-        for attr in (
-            "source_count",
-            "parsed_records",
-            "effective_entities",
-            "comparable_links",
-            "uncovered_segments",
-            "applicable_queries",
-        ):
-            _require_strict_int(getattr(self, attr), minimum=0, code="invalid_count")
+        for name in METRIC_NAMES:
+            _require_strict_int(getattr(self, name), minimum=0, code="invalid_count")
 
     def to_public_dict(self) -> dict[str, int]:
-        return {
-            "source_count": self.source_count,
-            "parsed_records": self.parsed_records,
-            "effective_entities": self.effective_entities,
-            "comparable_links": self.comparable_links,
-            "uncovered_segments": self.uncovered_segments,
-            "applicable_queries": self.applicable_queries,
-        }
+        return {name: getattr(self, name) for name in METRIC_NAMES}
 
     @classmethod
     def from_dict(cls, data: Any) -> CoverageMetrics:
-        if type(data) is not dict:
-            raise ContractError("invalid_coverage_metrics")
-        required = {
-            "source_count",
-            "parsed_records",
-            "effective_entities",
-            "comparable_links",
-            "uncovered_segments",
-            "applicable_queries",
-        }
-        keys = set(data)
-        if required - keys:
-            raise ContractError("missing_required_field")
-        if keys - required:
-            raise ContractError("unexpected_field")
-        return cls(**{k: data[k] for k in required})
+        _require_fields(data, REQUIRED_METRIC_KEYS, code="invalid_coverage_metrics")
+        return cls(**data)
+
+
+_QUERY_COUNTS = frozenset({"matched_count", "missing_match_count", "extra_match_count"})
+# Preserve the distinction between a missing extensions key and an explicit {}.
+_NO_EXTENSIONS: Mapping[str, str | int | bool] = MappingProxyType({})
+
+
+def validate_query_summary(summary: Any) -> None:
+    """Validate the public query fields and optional, all-or-none match counts."""
+    if type(summary) is not dict or type(summary.get("kind")) is not str:
+        raise ContractError("invalid_query_summary")
+    kind = summary["kind"]
+    if kind == QueryKind.DEFAULT:
+        if summary.keys() != {"kind"}:
+            raise ContractError("invalid_query_summary")
+        return
+    if kind == QueryKind.HTTP_STATUS:
+        required = {"kind", "status"}
+        _require_strict_int(summary.get("status"), minimum=100, maximum=599, code="invalid_query_summary")
+    elif kind == QueryKind.MISSING_MODULE:
+        required = {"kind", "allowed_module_count"}
+        _require_strict_int(summary.get("allowed_module_count"), minimum=0, code="invalid_query_summary")
+    else:
+        raise ContractError("invalid_query_summary")
+    if summary.keys() == required:
+        return
+    if summary.keys() != required | _QUERY_COUNTS:
+        raise ContractError("invalid_query_summary")
+    for key in _QUERY_COUNTS:
+        _require_strict_int(summary[key], minimum=0, code="invalid_query_summary")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1499,6 +1462,7 @@ class AuditReport:
     query_summary: Mapping[str, Any] | None = None
     format: str = REPORT_FORMAT
     version: int = CONTRACT_SCHEMA_VERSION
+    extensions: Mapping[str, str | int | bool] = field(default_factory=lambda: _NO_EXTENSIONS)
     exit_code: ExitCode = field(init=False)
 
     def __post_init__(self) -> None:
@@ -1507,12 +1471,10 @@ class AuditReport:
             raise ContractError("invalid_mode")
         if type(self.profile) is not str or self.profile not in SUPPORTED_PROFILES:
             raise ContractError("unsupported_profile")
-        if not isinstance(self.privacy, SectionResult) or self.privacy.name != "privacy":
-            raise ContractError("invalid_section_result")
-        if not isinstance(self.utility, SectionResult) or self.utility.name != "utility":
-            raise ContractError("invalid_section_result")
-        if not isinstance(self.coverage, SectionResult) or self.coverage.name != "coverage":
-            raise ContractError("invalid_section_result")
+        for name in REPORT_SECTION_NAMES:
+            section = getattr(self, name)
+            if not isinstance(section, SectionResult) or section.name != name:
+                raise ContractError("invalid_section_result")
         if not isinstance(self.metrics, CoverageMetrics):
             raise ContractError("invalid_coverage_metrics")
         if not isinstance(self.issues, tuple) or any(
@@ -1524,24 +1486,28 @@ class AuditReport:
         if self.limited != (self.issue_count > len(self.issues)):
             raise ContractError("inconsistent_limited_flag")
         _require_strict_bool(self.synthetic_demo, code="invalid_synthetic_flag")
+        if self.extensions is not _NO_EXTENSIONS:
+            if not _is_mapping(self.extensions):
+                raise ContractError("invalid_extensions")
+            raw_extensions = self.extensions if type(self.extensions) is dict else dict(self.extensions)
+            try:
+                extensions = validate_report_extensions(raw_extensions)
+            except ExtensionValidationError as exc:
+                raise ContractError(exc.code) from None
+            object.__setattr__(self, "extensions", MappingProxyType(extensions))
         if self.format == REPORT_FORMAT_V2 and self.query_summary is None:
             raise ContractError("missing_required_field")
-        if self.format == REPORT_FORMAT and self.query_summary is not None:
-            raise ContractError("unexpected_field")
-        if self.format == REPORT_FORMAT_V2:
+        if self.query_summary is not None:
+            if self.format != REPORT_FORMAT_V2:
+                raise ContractError("unexpected_field")
             if not isinstance(self.query_summary, Mapping):
                 raise ContractError("invalid_query_summary")
             summary = dict(self.query_summary)
-            kind = summary.get("kind")
-            valid = (
-                (kind == "default" and set(summary) == {"kind"})
-                or (kind == "http_status" and set(summary) in ({"kind", "status"}, {"kind", "status", "matched_count", "missing_match_count", "extra_match_count"}) and type(summary.get("status")) is int and 100 <= summary["status"] <= 599 and all(type(summary[k]) is int and summary[k] >= 0 for k in set(summary) - {"kind", "status"}))
-                or (kind == "missing_module" and set(summary) in ({"kind", "allowed_module_count"}, {"kind", "allowed_module_count", "matched_count", "missing_match_count", "extra_match_count"}) and type(summary.get("allowed_module_count")) is int and summary["allowed_module_count"] >= 0 and all(type(summary[k]) is int and summary[k] >= 0 for k in set(summary) - {"kind", "allowed_module_count"}))
-            )
-            if not valid:
-                raise ContractError("invalid_query_summary")
+            validate_query_summary(summary)
             object.__setattr__(self, "query_summary", MappingProxyType(summary))
-        computed = compute_exit_code(self.privacy.status, self.utility.status, self.coverage.status)
+        computed = compute_exit_code(
+            self.privacy.status, self.utility.status, self.coverage.status, metrics=self.metrics,
+        )
         object.__setattr__(self, "exit_code", computed)
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -1562,8 +1528,10 @@ class AuditReport:
             "issues": [issue.to_public_dict() for issue in self.issues],
             "synthetic_demo": self.synthetic_demo,
         }
-        if self.format == REPORT_FORMAT_V2:
-            result["query_summary"] = dict(self.query_summary or {})
+        if self.query_summary is not None:
+            result["query_summary"] = dict(self.query_summary)
+        if self.extensions is not _NO_EXTENSIONS:
+            result["extensions"] = dict(self.extensions)
         return result
 
     def to_public_json(self, *, indent: int | None = 2) -> str:
@@ -1572,30 +1540,15 @@ class AuditReport:
 
 def report_from_dict(data: Any) -> AuditReport:
     """Validate and reconstruct a public AuditReport from a JSON-decoded dict."""
-    if type(data) is not dict:
-        raise ContractError("invalid_report")
-    required = {
-        "format",
-        "version",
-        "mode",
-        "profile",
-        "exit_code",
-        "sections",
-        "metrics",
-        "issue_count",
-        "limited",
-        "issues",
-        "synthetic_demo",
-    }
-    keys = set(data)
-    if required - keys:
-        raise ContractError("missing_required_field")
-    if keys - (required | {"query_summary"}):
+    _require_fields(
+        data, REQUIRED_REPORT_KEYS, optional=OPTIONAL_REPORT_KEYS | {"query_summary"}, code="invalid_report",
+    )
+    if data["format"] == REPORT_FORMAT and "query_summary" in data:
         raise ContractError("unexpected_field")
-    if data.get("format") == REPORT_FORMAT and "query_summary" in data:
-        raise ContractError("unexpected_field")
-    if data.get("format") == REPORT_FORMAT_V2 and "query_summary" not in data:
-        raise ContractError("missing_required_field")
+    if "query_summary" in data and type(data["query_summary"]) is not dict:
+        raise ContractError("invalid_query_summary")
+    if "extensions" in data and type(data["extensions"]) is not dict:
+        raise ContractError("invalid_extensions")
     sections = data["sections"]
     if type(sections) is not dict or set(sections) != ALLOWED_SECTIONS:
         raise ContractError("invalid_section_result")
@@ -1616,8 +1569,9 @@ def report_from_dict(data: Any) -> AuditReport:
         limited=data["limited"],
         synthetic_demo=data["synthetic_demo"],
         query_summary=data.get("query_summary"),
+        extensions=data.get("extensions", _NO_EXTENSIONS),
     )
-    _require_strict_int(data["exit_code"], minimum=0, code="invalid_exit_code")
+    _require_strict_int(data["exit_code"], minimum=0, maximum=3, code="invalid_exit_code")
     if data["exit_code"] != int(report.exit_code):
         raise ContractError("inconsistent_exit_code")
     return report
@@ -1628,19 +1582,43 @@ def report_from_dict(data: Any) -> AuditReport:
 # ---------------------------------------------------------------------------
 
 
-def public_contract_examples() -> Mapping[str, Mapping[str, Any]]:
-    """Return canonical single-request & single-traceback contract examples.
-
-    Contains strictly sanitized synthetic placeholders: zero raw input snippets,
-    zero filesystem paths, zero alias mapping tables, and zero digest values.
-    """
-    request_header = ShareHeader(
-        format=SHARE_FORMAT,
-        version=1,
-        profile="request",
-        question="Which application event matches status 504?",
+def _public_example(
+    profile: str,
+    question: str,
+    records: tuple[ShareRecord, ...],
+    *,
+    utility_code: str,
+    coverage_code: str,
+) -> Mapping[str, Any]:
+    header = ShareHeader(profile=profile, question=question, synthetic_demo=True)
+    count = len(records)
+    report = AuditReport(
+        mode="audit",
+        profile=profile,
+        privacy=SectionResult("privacy", SectionStatus.PASS, ("zero_residuals",), checked_count=count),
+        utility=SectionResult("utility", SectionStatus.PASS, (utility_code,), checked_count=1),
+        coverage=SectionResult("coverage", SectionStatus.PASS, (coverage_code,), checked_count=count),
+        metrics=CoverageMetrics(
+            source_count=1,
+            parsed_records=count,
+            effective_entities=1,
+            comparable_links=0,
+            uncovered_segments=0,
+            applicable_queries=1,
+        ),
         synthetic_demo=True,
     )
+    return MappingProxyType({
+        "header": header,
+        "records": records,
+        "candidate_markdown": serialize_candidate(header, records, envelope_format=EnvelopeFormat.MARKDOWN),
+        "candidate_jsonl": serialize_candidate(header, records, envelope_format=EnvelopeFormat.JSONL),
+        "report": report,
+    })
+
+
+def public_contract_examples() -> Mapping[str, Mapping[str, Any]]:
+    """Return synthetic request and traceback examples with no raw values or mappings."""
     request_records = (
         ShareRecord(
             source=1,
@@ -1654,61 +1632,6 @@ def public_contract_examples() -> Mapping[str, Mapping[str, Any]]:
                 "authorization": "[REMOVED]",
             },
         ),
-    )
-    request_candidate_md = serialize_candidate(
-        request_header,
-        request_records,
-        envelope_format=EnvelopeFormat.MARKDOWN,
-    )
-    request_candidate_jsonl = serialize_candidate(
-        request_header,
-        request_records,
-        envelope_format=EnvelopeFormat.JSONL,
-    )
-    request_report = AuditReport(
-        mode="audit",
-        profile="request",
-        privacy=SectionResult(
-            name="privacy",
-            status=SectionStatus.PASS,
-            reason_codes=("zero_residuals",),
-            checked_count=1,
-            issue_count=0,
-        ),
-        utility=SectionResult(
-            name="utility",
-            status=SectionStatus.PASS,
-            reason_codes=("diagnostic_fields_preserved",),
-            checked_count=1,
-            issue_count=0,
-        ),
-        coverage=SectionResult(
-            name="coverage",
-            status=SectionStatus.PASS,
-            reason_codes=("full_coverage",),
-            checked_count=1,
-            issue_count=0,
-        ),
-        metrics=CoverageMetrics(
-            source_count=1,
-            parsed_records=1,
-            effective_entities=1,
-            comparable_links=0,
-            uncovered_segments=0,
-            applicable_queries=1,
-        ),
-        issues=(),
-        issue_count=0,
-        limited=False,
-        synthetic_demo=True,
-    )
-
-    traceback_header = ShareHeader(
-        format=SHARE_FORMAT,
-        version=1,
-        profile="traceback",
-        question="Why did the terminal exception occur on this call chain?",
-        synthetic_demo=True,
     )
     traceback_records = (
         ShareRecord(
@@ -1736,73 +1659,19 @@ def public_contract_examples() -> Mapping[str, Mapping[str, Any]]:
             },
         ),
     )
-    traceback_candidate_md = serialize_candidate(
-        traceback_header,
-        traceback_records,
-        envelope_format=EnvelopeFormat.MARKDOWN,
-    )
-    traceback_candidate_jsonl = serialize_candidate(
-        traceback_header,
-        traceback_records,
-        envelope_format=EnvelopeFormat.JSONL,
-    )
-    traceback_report = AuditReport(
-        mode="audit",
-        profile="traceback",
-        privacy=SectionResult(
-            name="privacy",
-            status=SectionStatus.PASS,
-            reason_codes=("zero_residuals",),
-            checked_count=2,
-            issue_count=0,
+    return MappingProxyType({
+        "single_request": _public_example(
+            "request",
+            "Which application event matches status 504?",
+            request_records,
+            utility_code="diagnostic_fields_preserved",
+            coverage_code="full_coverage",
         ),
-        utility=SectionResult(
-            name="utility",
-            status=SectionStatus.PASS,
-            reason_codes=("traceback_chain_preserved",),
-            checked_count=1,
-            issue_count=0,
+        "single_traceback": _public_example(
+            "traceback",
+            "Why did the terminal exception occur on this call chain?",
+            traceback_records,
+            utility_code="traceback_chain_preserved",
+            coverage_code="cross_file_not_applicable",
         ),
-        coverage=SectionResult(
-            name="coverage",
-            status=SectionStatus.PASS,
-            reason_codes=("cross_file_not_applicable",),
-            checked_count=2,
-            issue_count=0,
-        ),
-        metrics=CoverageMetrics(
-            source_count=1,
-            parsed_records=2,
-            effective_entities=1,
-            comparable_links=0,
-            uncovered_segments=0,
-            applicable_queries=1,
-        ),
-        issues=(),
-        issue_count=0,
-        limited=False,
-        synthetic_demo=True,
-    )
-
-    return MappingProxyType(
-        {
-            "single_request": MappingProxyType(
-                {
-                    "header": request_header,
-                    "records": request_records,
-                    "candidate_markdown": request_candidate_md,
-                    "candidate_jsonl": request_candidate_jsonl,
-                    "report": request_report,
-                }
-            ),
-            "single_traceback": MappingProxyType(
-                {
-                    "header": traceback_header,
-                    "records": traceback_records,
-                    "candidate_markdown": traceback_candidate_md,
-                    "candidate_jsonl": traceback_candidate_jsonl,
-                    "report": traceback_report,
-                }
-            ),
-        }
-    )
+    })

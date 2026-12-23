@@ -126,10 +126,10 @@ def _line_number_at(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def _is_placeholder_value(value: Any, ignore_values: Collection[Any] = ()) -> bool:
+def is_placeholder_value(value: Any, ignore_values: Collection[Any] = ()) -> bool:
     if value is None or type(value) is bool:
         return True
-    if any(type(value) is type(ign) and value == ign for ign in ignore_values):
+    if ignore_values and any(type(value) is type(ign) and value == ign for ign in ignore_values):
         return True
     if type(value) is str:
         stripped = value.strip().lower()
@@ -146,7 +146,7 @@ def _is_placeholder_value(value: Any, ignore_values: Collection[Any] = ()) -> bo
     return False
 
 
-def _split_path_prefix_and_basename(path_text: str) -> tuple[int, str, str]:
+def split_path_components(path_text: str) -> tuple[int, str, str]:
     """Return (split_offset_within_path_text, canonical_key, basename).
 
     Handles forward slash, single backslash, and JSON-escaped double backslash.
@@ -177,37 +177,62 @@ class _FileIdentityRegistry:
         return token
 
 
-def _find_paths(
-    text: str,
-) -> list[tuple[int, int, str]]:
-    """Find non-overlapping Windows and POSIX path spans in text."""
-    candidates: list[tuple[int, int, str]] = []
-    for match in _PATH_SCAN_RE.finditer(text):
-        group_name = match.lastgroup
-        if group_name is None:
-            continue
-        s, e = match.span(group_name)
-        raw = match.group(group_name)
-        # Trim accidental trailing punctuation on bare paths.
-        while raw and raw[-1] in (".", ",", ";", ")", "]", "}"):
-            raw = raw[:-1]
-            e -= 1
-        if e > s:
-            candidates.append((s, e, raw))
+_EntityHit = tuple[int, int, FindingCategory, str, PolicyAction, str | None]
 
-    # Prefer longer enclosing matches (e.g. quoted path with spaces over bare prefix).
-    candidates.sort(key=lambda item: (item[0], -(item[1] - item[0])))
-    selected: list[tuple[int, int, str]] = []
-    selected_end = -1
-    for s, e, raw in candidates:
-        # Candidates are ordered by start, then longest-first. Selected spans
-        # are therefore disjoint and have monotonically increasing ends, so
-        # overlap/containment is decided by the last selected end in O(1).
-        if s < selected_end:
+
+def _path_hits(
+    text: str,
+    allowed_basenames: Collection[str],
+    file_registry: _FileIdentityRegistry | None,
+    *,
+    offset: int = 0,
+) -> tuple[list[_EntityHit], list[tuple[int, int]]]:
+    """Split each path once, keeping offsets in the original text for policy checks."""
+    hits: list[_EntityHit] = []
+    spans: list[tuple[int, int]] = []
+    if "/" not in text and ":\\" not in text:
+        return hits, spans
+    registry = file_registry if file_registry is not None else _FileIdentityRegistry()
+    allowed = allowed_basenames if isinstance(allowed_basenames, (set, frozenset)) else set(allowed_basenames)
+    # The combined expression tries quoted paths first. finditer already yields
+    # ordered, disjoint matches, and trimming can only shorten them.
+    for match in _PATH_SCAN_RE.finditer(text):
+        group = match.lastgroup
+        if group is None:
             continue
-        selected.append((s, e, raw))
-        selected_end = e
-    return selected
+        path = match.group(group).rstrip(".,;)]}")
+        start = offset + match.start(group)
+        end = start + len(path)
+        spans.append((start, end))
+        prefix, canonical, basename = split_path_components(path)
+        scope = registry.scope_for(canonical)
+        split = start + prefix
+        if prefix:
+            hits.append((start, split, FindingCategory.PATH_PREFIX, "entity.path_prefix", PolicyAction.REMOVE, scope))
+        if basename:
+            action = PolicyAction.KEEP if basename in allowed else PolicyAction.ALIAS
+            hits.append((split, end, FindingCategory.FILENAME, "entity.filename", action, scope))
+    return hits, spans
+
+
+def _entity_findings(
+    hits: list[_EntityHit], text: str, source: int, record: int, base_line: int | None
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for idx, (start, end, category, rule, action, scope) in enumerate(hits, 1):
+        line = base_line if base_line is not None else _line_number_at(text, start)
+        findings.append(
+            Finding(
+                finding_id=f"EN-{source}-{record}-{idx:04d}",
+                location=Location(source, record, line, TextSpan(start, end)),
+                category=category,
+                rule_id=rule,
+                confidence=ConfidenceStatus.CONFIRMED,
+                suggested_action=action,
+                scope=scope,
+            )
+        )
+    return findings
 
 
 def _inside_any(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
@@ -275,75 +300,21 @@ def detect_entities_in_text(
     if not any(char in text for char in ("/", "@", ".", ":")):
         return ()
 
-    registry = file_registry if file_registry is not None else _FileIdentityRegistry()
-    allowed_set = (
-        allowed_basenames
-        if type(allowed_basenames) in (set, frozenset)
-        else set(allowed_basenames)
-    )
+    raw_hits, path_spans = _path_hits(text, allowed_basenames, file_registry)
 
-    raw_hits: list[
-        tuple[int, int, FindingCategory, str, ConfidenceStatus, PolicyAction, str | None]
-    ] = []
-    path_spans: list[tuple[int, int]] = []
-
-    # 1. OS paths -> PATH_PREFIX (REMOVE) + FILENAME (KEEP if allowlisted else ALIAS).
-    for path_s, path_e, path_text in (_find_paths(text) if "/" in text or ":\\" in text else ()):
-        path_spans.append((path_s, path_e))
-        split_at, canonical, basename = _split_path_prefix_and_basename(path_text)
-        file_scope = registry.scope_for(canonical)
-        if split_at > 0:
-            raw_hits.append(
-                (
-                    path_s,
-                    path_s + split_at,
-                    FindingCategory.PATH_PREFIX,
-                    "entity.path_prefix",
-                    ConfidenceStatus.CONFIRMED,
-                    PolicyAction.REMOVE,
-                    file_scope,
-                )
-            )
-        if basename:
-            fn_start = path_s + split_at
-            fn_end = path_e
-            if fn_end > fn_start:
-                action = PolicyAction.KEEP if basename in allowed_set else PolicyAction.ALIAS
-                raw_hits.append(
-                    (
-                        fn_start,
-                        fn_end,
-                        FindingCategory.FILENAME,
-                        "entity.filename",
-                        ConfidenceStatus.CONFIRMED,
-                        action,
-                        file_scope,
-                    )
-                )
-
-    # 2. Email addresses (may intentionally overlap HOST on the domain part).
+    # Email addresses (may intentionally overlap HOST on the domain part).
     for match in (_EMAIL_RE.finditer(text) if "@" in text else ()):
         s, e = match.span()
         if _inside_any(s, e, path_spans):
             continue
-        raw_hits.append(
-            (
-                s,
-                e,
-                FindingCategory.EMAIL,
-                "entity.email",
-                ConfidenceStatus.CONFIRMED,
-                PolicyAction.ALIAS,
-                "email",
-            )
-        )
+        raw_hits.append((s, e, FindingCategory.EMAIL, "entity.email", PolicyAction.ALIAS, "email"))
 
     # Dots wholly inside paths cannot produce usable IP or host findings.
     has_scannable_dot = "." in text and (
         not path_spans or _contains_char_outside_spans(text, ".", path_spans)
     )
 
-    # 3. IPv4 addresses (strict complete boundary).
+    # IPv4 addresses (strict complete boundary).
     ip_spans: list[tuple[int, int]] = []
     for match in (_IPV4_RE.finditer(text) if has_scannable_dot else ()):
         token = match.group(0)
@@ -353,19 +324,9 @@ def detect_entities_in_text(
         if _inside_any(s, e, path_spans):
             continue
         ip_spans.append((s, e))
-        raw_hits.append(
-            (
-                s,
-                e,
-                FindingCategory.IP_ADDRESS,
-                "entity.ipv4",
-                ConfidenceStatus.CONFIRMED,
-                PolicyAction.ALIAS,
-                "ip",
-            )
-        )
+        raw_hits.append((s, e, FindingCategory.IP_ADDRESS, "entity.ipv4", PolicyAction.ALIAS, "ip"))
 
-    # 4. IPv6 addresses (strict complete boundary).
+    # IPv6 addresses (strict complete boundary).
     for match in (_IPV6_RE.finditer(text) if ":" in text else ()):
         token = match.group(0)
         if not _is_valid_ipv6(token):
@@ -374,19 +335,9 @@ def detect_entities_in_text(
         if _inside_any(s, e, path_spans) or _inside_any(s, e, ip_spans):
             continue
         ip_spans.append((s, e))
-        raw_hits.append(
-            (
-                s,
-                e,
-                FindingCategory.IP_ADDRESS,
-                "entity.ipv6",
-                ConfidenceStatus.CONFIRMED,
-                PolicyAction.ALIAS,
-                "ip",
-            )
-        )
+        raw_hits.append((s, e, FindingCategory.IP_ADDRESS, "entity.ipv6", PolicyAction.ALIAS, "ip"))
 
-    # 5. Hostnames / FQDNs (excluding file extensions, path interiors, and IPv4s).
+    # Hostnames / FQDNs (excluding file extensions, path interiors, and IPv4s).
     for match in (_HOST_RE.finditer(text) if has_scannable_dot else ()):
         s, e = match.span()
         if _inside_any(s, e, path_spans) or _inside_any(s, e, ip_spans):
@@ -395,42 +346,10 @@ def detect_entities_in_text(
         suffix = token.rsplit(".", 1)[-1].lower()
         if suffix in _NON_HOST_EXTENSIONS:
             continue
-        raw_hits.append(
-            (
-                s,
-                e,
-                FindingCategory.HOST,
-                "entity.host",
-                ConfidenceStatus.CONFIRMED,
-                PolicyAction.ALIAS,
-                "host",
-            )
-        )
+        raw_hits.append((s, e, FindingCategory.HOST, "entity.host", PolicyAction.ALIAS, "host"))
 
-    raw_hits.sort(key=lambda item: (item[0], item[1], item[3]))
-    findings: list[Finding] = []
-    for idx, (s, e, cat, rule_id, conf, action, scope) in enumerate(raw_hits, 1):
-        line_no = base_line if base_line is not None else _line_number_at(text, s)
-        findings.append(
-            Finding(
-                finding_id=f"EN-{source}-{record}-{idx:04d}",
-                location=Location(
-                    source=source,
-                    record=record,
-                    line=line_no,
-                    span=TextSpan(start=s, end=e),
-                ),
-                category=cat,
-                rule_id=rule_id,
-                confidence=conf,
-                suggested_action=action,
-                scope=scope,
-                matched_text=None,
-                raw_field_name=None,
-                internal_note=None,
-            )
-        )
-    return tuple(findings)
+    raw_hits.sort(key=lambda hit: (hit[0], hit[1], hit[3]))
+    return tuple(_entity_findings(raw_hits, text, source, record, base_line))
 
 
 def _is_simple_ascii_json_string(item: Any) -> bool:
@@ -475,6 +394,34 @@ def _locate_json_field_value_span(raw_line: str, key: str, value: Any) -> tuple[
     return None
 
 
+# Only these structured fields can omit the raw scan. Unknown keys may themselves
+# contain entities, and complex values can hide text outside a scalar field.
+_STRUCTURED_SECRET_FIELDS = frozenset({
+    "authorization", "proxy_authorization", "x_api_key", "x_auth_token", "auth_header",
+    "auth_token", "password", "passwd", "pwd", "passphrase", "cookie", "session_id",
+    "session_token", "access_token", "refresh_token", "id_token", "csrf_token", "token",
+    "jwt", "secret", "api_key", "apikey", "private_key", "signing_key", "client_secret",
+})
+
+
+def _requires_entity_scan(fields: Mapping[str, Any], request_fields: Collection[str]) -> bool:
+    for key, value in fields.items():
+        if type(key) is not str:
+            return True
+        if key not in request_fields and key not in {"status", "event", "line", "file"}:
+            if key.lower().replace("-", "_") not in _STRUCTURED_SECRET_FIELDS:
+                return True
+        if type(value) is not str:
+            if type(value) not in (int, float, bool, type(None)):
+                return True
+            continue
+        if key.lower() == "file":
+            continue
+        if not value.isascii() or "/" in value or "\\" in value or "@" in value or "." in value or ":" in value:
+            return True
+    return False
+
+
 def detect_entities_in_record(
     record_obj: Mapping[str, Any],
     raw_line: str,
@@ -494,64 +441,14 @@ def detect_entities_in_record(
     key is explicitly configured in ``request_fields``.
     """
     req_set = request_fields if type(request_fields) in (set, frozenset) else set(request_fields)
-    structured_keys = req_set | {"status", "event", "line", "file"}
-    structured_only = all(
-        type(key) is str and (key in structured_keys or key.lower().replace("-", "_") in {
-            "authorization", "proxy_authorization", "x_api_key", "x_auth_token", "auth_header",
-            "auth_token", "password", "passwd", "pwd", "passphrase", "cookie", "session_id",
-            "session_token", "access_token", "refresh_token", "id_token", "csrf_token", "token",
-            "jwt", "secret", "api_key", "apikey", "private_key", "signing_key", "client_secret",
-        })
-        for key in record_obj
-    )
-    scalar_text_values = tuple(
-        value
-        for key, value in record_obj.items()
-        if type(value) is str
-        and not (type(key) is str and key.lower().replace("-", "_") == "file")
-    )
-    needs_raw_text_scan = any(
-        (not value.isascii()) or any(marker in value for marker in ("/", "\\", "@", ".", ":"))
-        for value in scalar_text_values
-    )
-    if structured_only and not needs_raw_text_scan:
+    if not _requires_entity_scan(record_obj, req_set):
         text_findings = []
         file_value = record_obj.get("file")
         if type(file_value) is str and file_value:
             file_span = _locate_json_field_value_span(raw_line, "file", file_value)
             if file_span is not None:
-                registry = file_registry if file_registry is not None else _FileIdentityRegistry()
-                allowed_set = allowed_basenames if type(allowed_basenames) in (set, frozenset) else set(allowed_basenames)
-                for path_start, path_end, path_text in _find_paths(file_value):
-                    split_at, canonical, basename = _split_path_prefix_and_basename(path_text)
-                    scope = registry.scope_for(canonical)
-                    absolute_start = file_span[0] + path_start
-                    if split_at > 0:
-                        text_findings.append(
-                            Finding(
-                                finding_id=f"EN-{source}-{record}-{len(text_findings) + 1:04d}",
-                                location=Location(source, record, line or 1, TextSpan(absolute_start, absolute_start + split_at)),
-                                category=FindingCategory.PATH_PREFIX,
-                                rule_id="entity.path_prefix",
-                                confidence=ConfidenceStatus.CONFIRMED,
-                                suggested_action=PolicyAction.REMOVE,
-                                scope=scope,
-                            )
-                        )
-                    if basename:
-                        filename_start = absolute_start + split_at
-                        action = PolicyAction.KEEP if basename in allowed_set else PolicyAction.ALIAS
-                        text_findings.append(
-                            Finding(
-                                finding_id=f"EN-{source}-{record}-{len(text_findings) + 1:04d}",
-                                location=Location(source, record, line or 1, TextSpan(filename_start, file_span[0] + path_end)),
-                                category=FindingCategory.FILENAME,
-                                rule_id="entity.filename",
-                                confidence=ConfidenceStatus.CONFIRMED,
-                                suggested_action=action,
-                                scope=scope,
-                            )
-                        )
+                paths, _ = _path_hits(file_value, allowed_basenames, file_registry, offset=file_span[0])
+                text_findings = _entity_findings(paths, raw_line, source, record, line or 1)
     else:
         text_findings = list(
             detect_entities_in_text(
@@ -568,32 +465,26 @@ def detect_entities_in_record(
         for f in text_findings
         if f.location.span is not None
     }
-    next_idx = len(text_findings)
 
     for key, value in record_obj.items():
         if type(key) is not str:
             continue
-        target_cat: FindingCategory | None = None
-        target_rule: str | None = None
-        target_scope: str | None = None
-        lower_key = key.lower()
-
         if key in req_set and type(value) in (str, int):
             target_cat = FindingCategory.REQUEST_ID
             target_rule = "entity.request_id"
             target_scope = request_scope
-        elif lower_key in DEFAULT_USER_FIELDS and type(value) is str:
+        elif type(value) is str and key.lower() in DEFAULT_USER_FIELDS:
             target_cat = FindingCategory.USER_IDENTITY
             target_rule = "entity.user_field"
             target_scope = "user"
-        elif lower_key in DEFAULT_HOST_FIELDS and type(value) is str:
+        elif type(value) is str and key.lower() in DEFAULT_HOST_FIELDS:
             target_cat = FindingCategory.HOST
             target_rule = "entity.host_field"
             target_scope = "host"
         else:
             continue
 
-        if _is_placeholder_value(value, ignore_values=ignore_values):
+        if is_placeholder_value(value, ignore_values=ignore_values):
             continue
 
         span_pair = _locate_json_field_value_span(raw_line, key, value)
@@ -603,10 +494,9 @@ def detect_entities_in_record(
         if (s, e, target_cat) in existing_spans:
             continue
         existing_spans.add((s, e, target_cat))
-        next_idx += 1
         text_findings.append(
             Finding(
-                finding_id=f"EN-{source}-{record}-{next_idx:04d}",
+                finding_id=f"EN-{source}-{record}-{len(text_findings) + 1:04d}",
                 location=Location(
                     source=source,
                     record=record,
@@ -618,9 +508,6 @@ def detect_entities_in_record(
                 confidence=ConfidenceStatus.CONFIRMED,
                 suggested_action=PolicyAction.ALIAS,
                 scope=target_scope,
-                matched_text=None,
-                raw_field_name=None,
-                internal_note=None,
             )
         )
 

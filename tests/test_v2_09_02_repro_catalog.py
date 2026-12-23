@@ -9,7 +9,7 @@ import subprocess
 import sys
 import unittest
 
-from traceveil.v2.repro_catalog import (
+from tools.repro_catalog import (
     CatalogError,
     EvidenceArtifact,
     build_reproduction_catalog,

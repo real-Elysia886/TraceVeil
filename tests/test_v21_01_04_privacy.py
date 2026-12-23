@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 
+from traceveil.v2.candidate_parser import parse_external_candidate
 from traceveil.v2.contracts import EnvelopeFormat, InputKind, SectionStatus
 from traceveil.v2.ingest import paste_input, read_sources
 from traceveil.v2.service import audit_candidate, prepare_candidate
@@ -94,7 +95,103 @@ def _record_candidate_with_dynamic_leaks(payload: bytes) -> bytes:
     raise AssertionError("candidate record was not found")
 
 
+def _http_sources(request_id, **extra):
+    records = (
+        {"req": request_id, "status": 504, **extra},
+        {"req": request_id, "event": "Timeout", "line": 42},
+    )
+    return read_sources([
+        paste_input(json.dumps(row) + "\n", declared_kind=InputKind.REQUEST_JSONL) for row in records
+    ])
+
+
+_EXTERNAL_ROWS = (
+    '{"source":1,"record":1,"req":"EXT_A","status":504}',
+    '{"source":2,"record":1,"req":"EXT_A","event":"Timeout","line":42}',
+)
+
+
+def _external_candidate(extra: str = "") -> bytes:
+    first, second = _EXTERNAL_ROWS
+    if extra:
+        first = first[:-1] + "," + extra + "}"
+    return f"{first}\n{second}\n".encode()
+
+
 class V210104PrivacyTests(unittest.TestCase):
+    def test_external_unknown_fields_keep_numeric_privacy_values_visible(self):
+        sources = _http_sources("abc-001", db_password=1947.28)
+        for token in ("1947.28", "1.94728e3", "194728e-2"):
+            with self.subTest(token=token):
+                result = audit_candidate(sources, _external_candidate(f'"debug":[{token}]'))
+                self.assertEqual(result.exit_code, 1, result.report.to_public_dict())
+                self.assertEqual(result.report.privacy.status, SectionStatus.FAIL)
+                reason = "original_value_residual" if token == "1947.28" else "decoded_candidate_residual"
+                self.assertIn(reason, result.report.privacy.reason_codes)
+        self.assertEqual(audit_candidate(sources, _external_candidate('"debug":194728e-3')).exit_code, 0)
+
+        for credential in (["1947.28", 1947.28], [1947.28, "1947.28"]):
+            with self.subTest(credential=credential):
+                sources = _http_sources("abc-001", db_password=credential)
+                result = audit_candidate(sources, _external_candidate('"vendor":194728e-2'))
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("decoded_candidate_residual", result.report.privacy.reason_codes)
+
+    def test_external_unknown_field_cannot_hide_short_numeric_request_id(self):
+        clean = _external_candidate('"vendor":"unrelated"')
+        mapped = parse_external_candidate(_external_candidate()).mapped_sha256
+        self.assertIsNotNone(mapped)
+        for request_id in (42, "42"):
+            sources = _http_sources(request_id)
+            # The legitimate line number in the second row is also 42.
+            self.assertEqual(audit_candidate(sources, clean).exit_code, 0)
+            for field in ('"debug":42', '"42":"vendor-key"', r'"\u0034\u0032":"key"',
+                          r'"debug":["\u0034\u0032"]', '"debug":[{"line":4.2e1}]'):
+                with self.subTest(request_id=request_id, field=field):
+                    candidate = _external_candidate(field)
+                    parsed = parse_external_candidate(candidate)
+                    self.assertEqual(parsed.mapped_sha256, mapped)
+                    self.assertEqual(parsed.status, SectionStatus.PASS)
+                    result = audit_candidate(sources, candidate)
+                    self.assertEqual(result.exit_code, 1, result.report.to_public_dict())
+                    self.assertEqual(result.report.privacy.status, SectionStatus.FAIL)
+                    self.assertIn("structured_short_residual", result.report.privacy.reason_codes)
+
+    def test_untrusted_header_does_not_hide_short_ids_in_readable_records(self):
+        sources = _http_sources(42)
+        clean = prepare_candidate(sources, envelope_format=EnvelopeFormat.JSONL)
+        rows = [json.loads(line) for line in clean.snapshot.payload_bytes.splitlines()]
+        rows[0]["version"] = 99
+        for row in rows[1:]:
+            row["fields"]["request"] = "42"
+        result = audit_candidate(sources, "\n".join(map(json.dumps, rows)).encode())
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("unsupported_version", result.report.coverage.reason_codes)
+        self.assertIn("structured_short_residual", result.report.privacy.reason_codes)
+
+    def test_bundle_metadata_is_scanned_outside_declared_records(self):
+        sources = _http_sources(42)
+        groups = [{"source": i, "records": [json.loads(row)]} for i, row in enumerate(_EXTERNAL_ROWS, 1)]
+        bundle = {"format": "external-bundle-v1", "sources": groups}
+        self.assertEqual(audit_candidate(sources, json.dumps(bundle).encode()).exit_code, 0)
+        for container in (bundle, groups[0]):
+            container["vendor"] = {"records": [{"source": 42}]}
+            result = audit_candidate(sources, json.dumps(bundle, indent=2).encode())
+            self.assertEqual(result.exit_code, 1, result.report.to_public_dict())
+            self.assertIn("structured_short_residual", result.report.privacy.reason_codes)
+            del container["vendor"]
+
+    def test_normalized_identity_columns_cannot_reappear_in_question(self):
+        for key in ("User-Email", " user ", "Client-IP", " HOST "):
+            with self.subTest(key=key):
+                sources = _http_sources("abc-001", **{key: "syntheticid"})
+                clean = prepare_candidate(sources, envelope_format=EnvelopeFormat.JSONL)
+                self.assertTrue(clean.approved, clean.report.to_public_dict())
+                changed = _change_header(clean.snapshot.payload_bytes, question="syntheticid")
+                result = audit_candidate(sources, changed)
+                self.assertEqual(result.exit_code, 1)
+                self.assertEqual(result.report.privacy.status, SectionStatus.FAIL)
+
     def test_question_short_request_id_raw_and_unicode_json_escape_fail_in_both_envelopes(self):
         sources = _sources_with_short_request_id()
         for envelope in (EnvelopeFormat.JSONL, EnvelopeFormat.MARKDOWN):
@@ -168,10 +265,12 @@ class V210104PrivacyTests(unittest.TestCase):
         sources = _sources_with_short_request_id()
         prepared = prepare_candidate(sources, envelope_format=EnvelopeFormat.JSONL)
         assert prepared.snapshot is not None
-        candidate = _change_header(prepared.snapshot.payload_bytes, question="the value was ab")
-        result = audit_candidate(sources, candidate)
-        self.assertEqual(result.exit_code, 3, result.report.to_public_dict())
-        self.assertEqual(result.report.privacy.status, SectionStatus.REVIEW)
+        for question in ("the value was ab", "ab"):
+            with self.subTest(question=question):
+                candidate = _change_header(prepared.snapshot.payload_bytes, question=question)
+                result = audit_candidate(sources, candidate)
+                self.assertEqual(result.exit_code, 3, result.report.to_public_dict())
+                self.assertEqual(result.report.privacy.status, SectionStatus.REVIEW)
 
     def test_unknown_key_and_dynamic_value_still_scan_original_username(self):
         sources = [_source_with_home_user("demo")]

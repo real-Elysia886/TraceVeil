@@ -38,6 +38,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Lint Python with Ruff
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' }}
+        run: |
+          python -m pip install "ruff==0.17.8"
+          python -m ruff check src tools scripts tests traceveil_review_tests.py
+
       - name: Prepare packaging tools for offline build tests
         run: python -m pip install "setuptools>=77.0.3" wheel build
 
@@ -57,12 +63,11 @@ jobs:
       - name: Validate the V2 task graph
         run: python scripts/v2_tasks.py check
 
-      - name: Run the complete regression suite
-        run: python -m unittest discover -s tests -q
-
-      - name: Run local-equivalent regression and synthetic smoke
-        if: ${{ !cancelled() }}
-        run: python scripts/ci_local.py --summary-out ci-summary.json
+      - name: Run full regression, dev benchmark and synthetic smoke
+        env:
+          TRACEVEIL_MATRIX_OS: ${{ matrix.os }}
+          TRACEVEIL_MATRIX_PYTHON: ${{ matrix.python-version }}
+        run: python scripts/ci_local.py --full --summary-out ci-summary.json
 
       - name: Upload synthetic CI summary
         if: ${{ !cancelled() }}

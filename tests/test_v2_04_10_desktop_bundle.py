@@ -11,15 +11,29 @@ import tempfile
 import unittest
 
 from traceveil.v2.desktop_bundle import (
+    DESKTOP_ARTIFACT_NAME,
     EVIDENCE_HEADLESS_DOUBLE,
     EVIDENCE_REAL_WINDOWS_TK,
+    run_headless_double_smoke,
+)
+from tools.desktop_build import (
     build_windows_desktop_artifact,
     check_build_script_config,
-    run_headless_double_smoke,
     run_real_window_smoke,
 )
 
 PROJECT = Path(__file__).resolve().parents[1]
+
+
+def _run_build_script(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(PROJECT / "scripts/build_windows_desktop.py"), *args],
+        cwd=PROJECT,
+        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
 
 class V20410DesktopBundleTests(unittest.TestCase):
@@ -36,38 +50,45 @@ class V20410DesktopBundleTests(unittest.TestCase):
         self.assertEqual(double_res["clipboard_reads"], 0)
 
     def test_v2_04_10_build_script_cli_check_mode_and_rejects_in_repo_out_dir(self) -> None:
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        proc = subprocess.run(
-            [sys.executable, str(PROJECT / "scripts/build_windows_desktop.py"), "--check"],
-            cwd=PROJECT,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        proc = _run_build_script("--check")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["build_script_check"]["ok"])
         self.assertFalse(payload["headless_double_regression"]["counts_as_real_machine_evidence"])
 
-        bad = subprocess.run(
-            [
-                sys.executable,
-                str(PROJECT / "scripts/build_windows_desktop.py"),
-                "--build",
-                "--out-dir",
-                str(PROJECT / "dist"),
-            ],
-            cwd=PROJECT,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(bad.returncode, 2)
-        self.assertFalse((PROJECT / "dist").exists())
+        dist = PROJECT / "dist"
+        had_dist = dist.exists()
+        bad = _run_build_script("--build", "--out-dir", str(dist))
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+        self.assertEqual(json.loads(bad.stdout), {"ok": False, "error": "out_dir_must_be_outside_repo_root"})
+        self.assertEqual(dist.exists(), had_dist)
+
+    def test_build_requires_an_explicit_output_directory(self) -> None:
+        proc = _run_build_script("--build")
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"ok": False, "error": "build_requires_out_dir"})
+
+    def test_nonempty_output_preserves_existing_desktop_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            old_files = {
+                out / f"{DESKTOP_ARTIFACT_NAME}.cmd": b"old launcher",
+                out / "venv_desktop/Scripts/python.exe": b"old interpreter",
+                out / "dist" / DESKTOP_ARTIFACT_NAME / f"{DESKTOP_ARTIFACT_NAME}.exe": b"old desktop",
+            }
+            for path, content in old_files.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+
+            for mode in ("venv_launcher", "pyinstaller"):
+                with self.subTest(mode=mode):
+                    with self.assertRaisesRegex(ValueError, "^desktop_output_not_empty$"):
+                        build_windows_desktop_artifact(PROJECT, out, mode=mode)
+                    proc = _run_build_script("--build", "--mode", mode, "--out-dir", str(out))
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertEqual(json.loads(proc.stdout), {"ok": False, "error": "desktop_output_not_empty"})
+                    self.assertEqual({p: p.read_bytes() for p in out.rglob("*") if p.is_file()}, old_files)
 
     @unittest.skipUnless(sys.platform == "win32", "Real Windows desktop smoke requires Windows.")
     def test_v2_04_10_real_windows_artifact_launches_from_empty_dir_with_real_tk_window(self) -> None:

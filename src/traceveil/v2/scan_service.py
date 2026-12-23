@@ -1,6 +1,6 @@
 """Read-only scan service that composes existing adapters and detectors."""
 
-from .adapter_jsonl import adapt_jsonl_source
+from .adapter_jsonl import AdapterResult, adapt_jsonl_source
 from .adapter_terminal import parse_terminal_source
 from .adapter_traceback import parse_python_traceback
 from .contracts import (
@@ -18,7 +18,7 @@ _REQUEST_FIELDS = frozenset({"request_id", "req"})
 _REQUEST_KNOWN_FIELDS = frozenset({"request_id", "req", "status", "event", "line", "id"})
 
 
-def _finding_issue(finding):
+def _finding_issue(finding: Finding) -> IssueRef:
     category = finding.category.value
     return IssueRef(
         code=f"risk_{category}",
@@ -33,7 +33,7 @@ def _finding_issue(finding):
     )
 
 
-def _finding_section(findings):
+def _finding_section(findings: tuple[Finding, ...]) -> SectionResult:
     if not findings:
         return SectionResult("privacy", SectionStatus.PASS, ("no_risks_detected",), 0, 0)
     confirmed = any(f.confidence.value == "confirmed" for f in findings)
@@ -42,11 +42,11 @@ def _finding_section(findings):
     return SectionResult("privacy", status, codes, len(findings), len(findings))
 
 
-def _summary_issues(findings):
+def _summary_issues(findings: tuple[Finding, ...]) -> tuple[IssueRef, ...]:
     return tuple(_finding_issue(finding) for finding in findings)
 
 
-def unsupported_input_report():
+def unsupported_input_report() -> AuditReport:
     issue = IssueRef(
         code="unsupported_input_kind", section="utility", severity="review",
     )
@@ -61,11 +61,11 @@ def unsupported_input_report():
     )
 
 
-def _plain_text_findings(source):
+def _plain_text_findings(source: Source) -> tuple[Finding, ...]:
     return tuple(detect_entities_in_source(source)) + tuple(detect_high_risk_in_source(source))
 
 
-def _request_findings(source, parsed):
+def _request_findings(source: Source, parsed: AdapterResult) -> tuple[Finding, ...]:
     if not parsed.records:
         # Scan the selected bytes independently even when JSON parsing failed.
         return _plain_text_findings(source)
@@ -84,7 +84,7 @@ def _request_findings(source, parsed):
     return tuple(findings)
 
 
-def scan_source(source):
+def scan_source(source: Source) -> AuditReport:
     """Scan one explicitly ingested source; never writes or returns raw values."""
     if not isinstance(source, Source):
         raise ValueError("invalid_source")
@@ -130,7 +130,9 @@ def scan_source(source):
         utility_status = SectionStatus.PASS if records else SectionStatus.REVIEW
         utility_codes = ("traceback_parsed",) if records else ("no_traceback_records",)
         utility = SectionResult("utility", utility_status, utility_codes, parsed_count, 0)
-        coverage_status = SectionStatus.REVIEW if uncovered_count or parsed.issues else SectionStatus.PASS
+        coverage_status = parsed.status
+        if uncovered_count and coverage_status is SectionStatus.PASS:
+            coverage_status = SectionStatus.REVIEW
         coverage_codes = parsed.reason_codes if parsed.issues else (
             ("pending_segments",) if uncovered_count else ("traceback_covered",)
         )

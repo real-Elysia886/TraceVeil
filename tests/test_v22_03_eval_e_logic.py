@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 from traceveil.v2.bench_eval_e import (
@@ -677,7 +675,6 @@ class TestV2203EvalELogic(unittest.TestCase):
     def test_v1_and_v2_real_samples_have_distinct_reports(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "candidate.jsonl"
             env = dict(__import__("os").environ)
             env["PYTHONPATH"] = str(root / "src")
             env["PYTHONDONTWRITEBYTECODE"] = "1"

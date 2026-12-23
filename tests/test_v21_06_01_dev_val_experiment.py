@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import replace
 import copy
 import json
 import os
@@ -267,6 +266,33 @@ class V21DevValExperimentTests(unittest.TestCase):
         result = verify_v21_experiment_report(changed)
         self.assertIn("preregistration_mismatch", result["errors"])
         self.assertIn("denominator_tampered", result["errors"])
+
+    def test_malformed_group_e_rows_and_artifacts_are_rejected_without_exceptions(self) -> None:
+        baseline = run_v21_dev_val_experiment(challenge_cases=load_cases_for_test())
+        for split, reason in (
+            ("dev", "group_e_recompute_mismatch"),
+            ("challenge_families", "challenge_recompute_mismatch"),
+        ):
+            with self.subTest(split=split):
+                changed = copy.deepcopy(baseline)
+                group = changed[split]["group_e"]
+                group["case_results"][0] = None
+                group["items"][0] = None
+                checked = verify_v21_experiment_report(changed)
+                self.assertFalse(checked["valid"])
+                self.assertIn(reason, checked["errors"])
+
+        changed = copy.deepcopy(baseline)
+        artifact = changed["dev"]["group_e"]["candidate_artifacts"][0]
+        artifact["candidate_byte_length"] = float(artifact["candidate_byte_length"])
+        self.assertIn("candidate_artifact_unbound", verify_v21_experiment_report(changed)["errors"])
+
+    def test_experiment_version_requires_an_integer(self) -> None:
+        report = run_v21_dev_val_experiment()
+        report["version"] = True
+        checked = verify_v21_experiment_report(report)
+        self.assertFalse(checked["valid"])
+        self.assertIn("format_mismatch", checked["errors"])
 
     def test_group_e_count_rate_bucket_and_span_tampering(self) -> None:
         report = run_v21_dev_val_experiment()

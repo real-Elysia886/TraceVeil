@@ -143,15 +143,19 @@ def read_sources(requests, *, stdin=None, title="", question=""):
         remaining -= len(raw)
     sources = []
     for source_id, request in enumerate(selected, 1):
-        if request.origin is SourceOrigin.FILE:
-            raw = _file_bytes(request.value, remaining)
-        elif request.origin is SourceOrigin.PASTE:
-            raw = _encode_text(request.value, remaining)
-        else:
-            stream = stdin if stdin is not None else getattr(sys.stdin, "buffer", None)
-            raw = _read_bounded(stream, remaining)
-        count = _line_count(raw)
-        text = _decode(raw)
+        try:
+            if request.origin is SourceOrigin.FILE:
+                raw = _file_bytes(request.value, remaining)
+            elif request.origin is SourceOrigin.PASTE:
+                raw = _encode_text(request.value, remaining)
+            else:
+                stream = stdin if stdin is not None else getattr(sys.stdin, "buffer", None)
+                raw = _read_bounded(stream, remaining)
+            count = _line_count(raw)
+            text = _decode(raw)
+        except ContractError as exc:
+            exc.source = source_id
+            raise
         remaining -= len(raw)
         sources.append(Source(
             source_id=source_id, origin=request.origin, declared_kind=request.declared_kind,

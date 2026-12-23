@@ -5,7 +5,7 @@
 ## 1. 交付版本与验收入口
 
 - **声明版本**：`0.1.0`（与 [`pyproject.toml`](../../pyproject.toml)、[`__init__.py`](../../src/traceveil/__init__.py) 与 [`cli.py`](../../src/traceveil/cli.py) 一致；零第三方运行时依赖）。
-- **干净副本全链路验收入口**：[`final_acceptance.py`](../../src/traceveil/v2/final_acceptance.py)
+- **干净副本全链路验收入口**：[`final_acceptance.py`](../../tools/final_acceptance.py)
 - **可独立复跑的验收命令**（不依赖作者开发目录）：
 
 ```powershell
@@ -13,7 +13,7 @@ $env:PYTHONPATH = (Join-Path $PWD 'src')
 $env:PYTHONDONTWRITEBYTECODE = '1'
 
 # 1) 干净副本全链路自动验收（旧 0.1.0 接口 + demo + request/traceback prepare->audit + 篡改拦截 + 第三方未知文本报 3 + dev 基准 + V2-08-02 包核查）
-py -3.13 -m traceveil.v2.final_acceptance
+py -3.13 -m tools.final_acceptance
 
 # 2) Windows 桌面独立产物构建与空目录真机窗口冒烟（V2-04-10）
 py -3.13 scripts/build_windows_desktop.py --smoke
@@ -33,7 +33,7 @@ py -3.13 -m unittest discover -s tests -q
 | 核心任务 B（Python Traceback） | `prepare --out` → `audit`（清除合成凭据与本机路径） | `0` | 已验证 |
 | 独立审计第三方未知文本 | 合法但无信封的第三方文本 `audit` | `3`（需人工复核，不误放行） | 已验证 |
 | 合成基准开发集（A–E） | `traceveil bench --suite dev --seed 20261216`（60 组合成样本） | `0`（完成率 100%、残留 0%、误放行 0、精确匹配 100%） | 已验证（仅合成开发集） |
-| 独立 wheel 与包内容核查 | [`package_audit.py`](../../src/traceveil/v2/package_audit.py) 双次重建 + 隔离安装 + 7 步冒烟 + 篡改归档拦截 | `0`（篡改归档拒绝） | 已验证（Windows Python 3.13 CLI） |
+| 独立 wheel 与包内容核查 | [`package_audit.py`](../../tools/package_audit.py) 双次重建 + 隔离安装 + 7 步冒烟 + 篡改归档拦截 | `0`（篡改归档拒绝） | 已验证（Windows Python 3.13 CLI） |
 | Windows 桌面真机冒烟 | [`build_windows_desktop.py`](../../scripts/build_windows_desktop.py) `--smoke`（独立 `traceveil-desktop.exe` 空目录启动、真 Tk 窗口、修订失效、清空退出） | `0`（零剪贴板读取、零开发路径、零残留写） | 已验证（Windows 11 Python 3.13.2） |
 
 ## 3. 已验证与未验证平台

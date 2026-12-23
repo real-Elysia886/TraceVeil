@@ -6,7 +6,6 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest import mock
 
 from traceveil.v2.contracts import ContractError, FindingCategory, InputKind, Location, PolicyAction, TextSpan
 from traceveil.v2.desktop_app import DesktopAppController, create_tk_desktop_app
@@ -364,7 +363,7 @@ class V210107DesktopExportReviewTests(unittest.TestCase):
                     target.read_bytes(),
                     question=controller.session.question,
                     allowed_basenames={"client.py"},
-                    manual_annotations=controller.session._manual_annotations,
+                    manual_annotations=controller.session.manual_annotations,
                     synthetic_demo=False,
                 )
                 self.assertEqual(external.exit_code, 0)

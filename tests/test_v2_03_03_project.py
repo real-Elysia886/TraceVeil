@@ -125,6 +125,58 @@ class V20303ProjectTests(unittest.TestCase):
         self.assertNotIn("SYNTH_UNKNOWN_BUSINESS_PROSE", json.dumps([r.to_dict() for r in res.records]))
         self.assertEqual(res.dispositions[0].disposition, "review")
 
+    def test_repeated_question_values_keep_scopes_and_credential_removal_priority(self):
+        row = json.dumps({
+            "request_id": "合成-r17",
+            "status": 504,
+            "user": "SYNTH_VAR",
+            "authorization": "Bearer SYNTH_VAR",
+        })
+        sources = read_sources([
+            paste_input(row + "\n", declared_kind=InputKind.REQUEST_JSONL) for _ in range(3)
+        ])
+        question = "合成-r17 合成-r17 SYNTH_VAR extra"
+        result = project_sources(
+            sources,
+            question=question,
+            question_removals=[(question.index("extra"), len(question))],
+            source_scopes={1: "team-a", 2: "team-b", 3: "team-a"},
+        )
+        self.assertEqual(result.status, SectionStatus.PASS)
+        first, second, last = (record.fields["request"] for record in result.records)
+        self.assertEqual(first, last)
+        self.assertNotEqual(first, second)
+        self.assertEqual(result.effective_entities, 3)
+        self.assertIsNotNone(result.header)
+        self.assertEqual(result.header.question, f"{last} {last} [REMOVED] [REMOVED]")
+
+    def test_mixed_source_counts_survive_a_later_parse_error(self):
+        sources = read_sources([
+            paste_input('{"request_id":"r-17","status":504,"unknown":7}\n', declared_kind=InputKind.REQUEST_JSONL),
+            paste_input("orphan\n", declared_kind=InputKind.PYTHON_TRACEBACK),
+            paste_input("status=504 extra\n", declared_kind=InputKind.TERMINAL_TEXT),
+            paste_input("{}X\n", declared_kind=InputKind.REQUEST_JSONL),
+        ])
+        result = project_sources(sources)
+        self.assertEqual(result.status, SectionStatus.ERROR)
+        self.assertIsNone(result.header)
+        self.assertEqual([record.position_key for record in result.records], [(1, 1), (3, 1)])
+        self.assertEqual(result.uncovered_segments, 2)
+        self.assertEqual(
+            [(d.disposition, d.projected_records, d.removed_fields, d.uncovered_count) for d in result.dispositions],
+            [("review", 1, 1, 1), ("review", 0, 1, 1), ("review", 1, 0, 1), ("error", 0, 0, 0)],
+        )
+
+    def test_unclosed_block_in_an_otherwise_structured_secret_requires_review(self):
+        marker = "-----BEGIN RSA PRIVATE KEY-----SYNTHETIC"
+        row = json.dumps({"request_id": "r-17", "status": 504, "authorization": marker})
+        sources = read_sources([paste_input(row + "\n", declared_kind=InputKind.REQUEST_JSONL)])
+        result = project_sources(sources)
+        self.assertEqual(result.status, SectionStatus.REVIEW)
+        self.assertIn("unclosed_high_risk_block", result.reason_codes)
+        self.assertEqual(result.records[0].fields["authorization"], "[REMOVED]")
+        self.assertNotIn(marker, repr(result))
+
     def test_v2_03_03_clean_python_traceback_projects_and_passes(self):
         tb = (
             "Traceback (most recent call last):\n"

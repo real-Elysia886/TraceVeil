@@ -10,11 +10,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-from traceveil.v2.contracts import AuditReport, ContractError, EnvelopeFormat, InputKind, LocalDiagnosticQuery, QueryKind, REPORT_FORMAT_V2, report_from_dict
+from traceveil.v2.contracts import ContractError, EnvelopeFormat, InputKind, LocalDiagnosticQuery, QueryKind, report_from_dict
 from traceveil.v2.candidate_parser import parse_external_candidate
 from traceveil.v2.ingest import paste_input, read_sources
 from traceveil.v2.service import audit_candidate, prepare_candidate
-import traceveil.v2.verify_traceback as traceback_verifier
 import importlib
 import builtins
 
@@ -55,6 +54,18 @@ class V210303MissingModuleTests(unittest.TestCase):
             b'"question":""', b'"question":"corp_private_mod"'
         )
         self.assertEqual(audit_candidate([private], leaked).exit_code, 1)
+
+    def test_empty_allowlist_does_not_skip_privacy_or_audit_provenance(self):
+        source = make_source(("requests",))
+        prepared = prepare_candidate([source], query=query("requests"))
+        candidate = prepared.snapshot.payload_bytes
+        result = audit_candidate([source], candidate, query=query())
+        self.assertEqual(result.report.mode, "audit")
+        self.assertEqual(result.report.privacy.status.value, "fail")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("query_evidence_missing", result.report.utility.reason_codes)
+        self.assertEqual(result.credential.raw_candidate_bytes, len(candidate))
+        self.assertNotIn("requests", result.report.to_public_json())
 
     def test_two_character_re_authorization_and_question_leak(self):
         source = make_source(("re",))

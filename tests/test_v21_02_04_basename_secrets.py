@@ -14,7 +14,7 @@ from traceveil.v2.bench_eval_e import (
 )
 from traceveil.v2.bench_families_core import generate_request_and_traceback_families
 from traceveil.v2.bench_families_extra import generate_terminal_and_insufficient_families
-from traceveil.v2.bench_secrets import (
+from tools.bench_secrets import (
     SecretRegressionCase,
     build_synthetic_secret_regression_cases,
     run_secret_regression,
@@ -22,7 +22,6 @@ from traceveil.v2.bench_secrets import (
 from traceveil.v2.bench_runner import DEFAULT_BENCH_SEED
 from traceveil.v2.candidate_parser import parse_external_candidate
 from traceveil.v2.contracts import (
-    EnvelopeFormat,
     FindingCategory,
     InputKind,
     SectionStatus,

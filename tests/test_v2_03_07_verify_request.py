@@ -273,6 +273,35 @@ class V20307VerifyRequestTests(unittest.TestCase):
         self.assertEqual(res_dup_bad.status, SectionStatus.FAIL)
         self.assertIn("alias_split", res_dup_bad.section.reason_codes)
 
+    def test_pair_limit_excludes_all_self_joins_at_duplicate_positions(self):
+        sources = read_sources([paste_input(
+            '{"request_id":"r","status":504,"event":"first","line":1}\n'
+            '{"request_id":"r","event":"second","line":2}\n',
+            declared_kind=InputKind.REQUEST_JSONL,
+        )])
+        first = {
+            "source": 1, "record": 1, "kind": "request_record",
+            "fields": {"request": "alias", "status": 504, "event": "first", "line": 1},
+        }
+        second = {
+            "source": 1, "record": 2, "kind": "request_record",
+            "fields": {"request": "alias", "event": "second", "line": 2},
+        }
+        header = {"format": SHARE_FORMAT, "version": 1, "profile": "request", "question": ""}
+        payload = "".join(json.dumps(row) + "\n" for row in (header, first, first, second))
+        parsed = parse_external_candidate(payload.encode())
+
+        # One original answer and two candidate copies fit the limit exactly.
+        result = verify_request_correlation(sources, parsed, max_correlation_pairs=3)
+        self.assertEqual(result.status, SectionStatus.REVIEW)
+        self.assertEqual(result.section.reason_codes, ("record_alignment_incomplete",))
+        self.assertEqual(result.original_match_count, 1)
+        self.assertEqual(result.candidate_match_count, 2)
+        self.assertEqual(result.missing_match_count, 0)
+        self.assertEqual(result.extra_match_count, 1)
+        limited = verify_request_correlation(sources, parsed, max_correlation_pairs=2)
+        self.assertEqual(limited.section.reason_codes, ("correlation_pair_limit_exceeded",))
+
     def test_v2_03_07_same_name_different_scopes_and_projection_with_random_aliases(self):
         # Source 1 (tenant_a gateway) + Source 2 (tenant_a app) + Source 3 (tenant_b app) all use "r-17"!
         sources = read_sources(

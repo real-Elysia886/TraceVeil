@@ -1,59 +1,52 @@
-"""Desktop application controller and thin Tk view wired to real V2-03-10 service (V2-04-04).
+"""Desktop editing and export for independently verified share bytes.
 
-Design invariants:
-- Zero clipboard reads, zero auto file-picker prompts, and zero history loading on startup.
-- Both bundled synthetic 504 demo sources and user-pasted/explicitly-picked files
-  pass through the exact same ``PrepareSession`` / ``prepare_candidate`` pipeline.
-- Any edit to sources, question, format, or policy immediately increments revision,
-  drops ``active_snapshot``, and disables copy/export actions.
-- High-risk items can NEVER be ignored or marked KEEP (enforces V2-03-01).
-- Long-running prepare jobs run in a worker thread and dispatch completions back
-  to the main thread strictly gated by ``(input_revision, policy_revision)`` and
-  window liveness (closed windows drop late completions silently).
-- ``tkinter`` is imported lazily so CLI and headless environments remain unaffected.
+Tk stays optional. Only explicit user actions read files or write the clipboard.
+The session owns the inputs, pending work and export approval.
 """
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import json
 import re
 import threading
-from typing import Collection, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Collection, Mapping, Protocol, Sequence
 
-from .adapter_jsonl import DEFAULT_REQUEST_CONFIG, RequestJSONLConfig, adapt_jsonl_source
+if TYPE_CHECKING:
+    import tkinter as tk
+
+from .adapter_jsonl import RequestJSONLConfig, adapt_jsonl_source
 from .contracts import (
     AuditReport,
     ContractError,
-    CoverageMetrics,
     EnvelopeFormat,
     ExitCode,
     FindingCategory,
     InputKind,
     IssueRef,
+    LocalDiagnosticQuery,
     Location,
+    QueryKind,
+    ShareRecord,
     MAX_SOURCES,
-    MAX_TOTAL_INPUT_BYTES,
     PolicyAction,
-    REPORT_FORMAT_V2,
     SectionStatus,
     Source,
     TextSpan,
     RecordKind,
-    SectionResult,
     parse_candidate_bytes,
 )
-from .demo_sample import BUNDLED_CASE504_DIR, DEMO_QUESTION
+from .demo_sample import BUNDLED_CASE504_DIR, DEMO_ALLOWED_BASENAMES, DEMO_QUESTION
 from .desktop_proto import ClipboardAdapter, FilePickerAdapter
 from .ingest import file_input, paste_input, read_sources
 from .policy import HIGH_RISK_CATEGORIES, ManualAnnotation
 from .safe_io import ensure_output_not_input, write_exclusive_bytes
-from .service import PrepareOutcome, PrepareSession, PrepareToken, VerifiedSnapshot
-from .contracts import LocalDiagnosticQuery, QueryKind
-from .candidate_parser import parse_external_candidate
+from .service import AuditOutcome, PrepareOutcome, PrepareSession, PrepareToken, VerifiedSnapshot
+from .candidate_parser import ParsedCandidateRecord
 
 CLIPBOARD_HISTORY_WARNING = (
     "提示：复制到系统剪贴板可能被操作系统剪贴板历史或同步服务留存；"
@@ -112,12 +105,10 @@ class ActionableIssue:
 
 @dataclass(frozen=True, slots=True)
 class SourceEntry:
-    """One explicit input source held in the desktop controller."""
+    """Presentation and overwrite protection only. Source content lives in the session."""
 
     label: str
-    declared_kind: InputKind
-    raw_text: str
-    source_obj: Source
+    path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +147,7 @@ class DesktopViewState:
     first_difference: str = "无"
     next_step_guidance: str = ""
     query_error: str | None = None
+    question_error: str | None = None
     status_input_text: str = "504"
     modules_input_text: str = ""
 
@@ -173,7 +165,7 @@ def _guess_kind_for_path(path: Path, text: str) -> InputKind:
     if non_empty:
         try:
             decoded = [json.loads(line) for line in non_empty[:3]]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             decoded = []
         if decoded and all(isinstance(row, dict) for row in decoded):
             return InputKind.REQUEST_JSONL
@@ -225,8 +217,75 @@ def _build_actionable_issue(issue: IssueRef) -> ActionableIssue:
     )
 
 
+def _http_clues(
+    records: Sequence[ShareRecord | ParsedCandidateRecord], target: int,
+) -> Iterator[tuple[int, int, str]]:
+    requests = {
+        record.fields["request"] for record in records
+        if record.kind == RecordKind.REQUEST_GATEWAY
+        and record.fields.get("status") == target
+        and type(record.fields.get("request")) in (str, int)
+    }
+    for record in records:
+        if record.kind not in (RecordKind.REQUEST_RECORD, RecordKind.REQUEST_APP):
+            continue
+        fields = record.fields
+        status, line = fields.get("status"), fields.get("line")
+        request = fields.get("request")
+        linked = (
+            record.kind == RecordKind.REQUEST_APP and status is None
+            and type(request) in (str, int) and request in requests
+        )
+        if type(line) is int and (status == target or linked):
+            yield record.source, line, fields.get("event") or fields.get("error") or "HTTP 关联事件"
+
+
+def _retained_clues(records: Sequence[ShareRecord], query: LocalDiagnosticQuery) -> tuple[str, ...]:
+    """Local explanation of the approved bytes. Never add it to the export."""
+    if query.kind is not QueryKind.MISSING_MODULE:
+        target = query.status_filter or 504
+        clues = tuple(
+            f"来源 {source} · 第 {line} 行 · {label} (HTTP {target})"
+            for source, line, label in _http_clues(records, target)
+        )
+        if clues:
+            return clues
+
+    # An exception refers to the last frame of its own chain and source.
+    frames = {
+        (rec.source, rec.fields.get("chain_index")): rec.fields.get("line")
+        for rec in records if rec.kind is RecordKind.TRACEBACK_FRAME
+    }
+    modules, fallback = [], []
+    for record in records:
+        fields = record.fields
+        where = f"来源 {record.source}"
+        if record.kind is RecordKind.TRACEBACK_EXCEPTION:
+            line = frames.get((record.source, fields.get("chain_index")))
+            if line is not None:
+                where += f" · 第 {line} 行"
+            if query.kind is QueryKind.MISSING_MODULE and fields.get("missing_module"):
+                modules.append(f"{where} · 缺包 {fields['missing_module']}")
+            fallback.append(f"{where} · {fields.get('exception_type', '异常线索')}")
+        elif record.kind is RecordKind.TERMINAL_LINE and "line" in fields:
+            detail = fields.get("error") or fields.get("status") or fields.get("text") or "终端线索"
+            fallback.append(f"{where} · 第 {fields['line']} 行 · {detail}")
+    return tuple(modules or fallback)
+
+
+def _issue_location(issue: IssueRef | ActionableIssue) -> str:
+    parts = []
+    if issue.source is not None:
+        parts.append(f"来源 {issue.source}")
+    if issue.line is not None:
+        parts.append(f"第 {issue.line} 行")
+    elif issue.record is not None:
+        parts.append(f"第 {issue.record} 条")
+    return " · ".join(parts)
+
+
 class DesktopAppController:
-    """Headless testable desktop controller backed by V2-03-10 PrepareSession."""
+    """Connect the session to local editing, display and export actions."""
 
     def __init__(
         self,
@@ -240,35 +299,26 @@ class DesktopAppController:
         self._file_picker = file_picker
         self._view = view
         self._dispatcher: MainThreadDispatcher = dispatcher or InlineDispatcher()
-        self._session = PrepareSession()
-        self._entries: list[SourceEntry] = []
-        self._source_file_paths: list[Path] = []
-        self._default_input_kind: InputKind = InputKind.UNKNOWN
-        self._active_source_index: int = 0
-        self._raw_view_visible: bool = False
-        self._busy: bool = False
-        self._closed: bool = False
-        self._envelope_format: EnvelopeFormat = EnvelopeFormat.MARKDOWN
-        self._last_export_result: ExportResult | None = None
-        self._difference_override: str | None = None
-        self._last_failed_action: str | None = None
-        self._last_failed_dest: Path | None = None
-        self._query = LocalDiagnosticQuery()
-        self._query_error: str | None = None
-        self._status_input_text = "504"
-        self._modules_input_text = ""
-        self._allowed_basenames: frozenset[str] = frozenset()
-        self._config = DEFAULT_REQUEST_CONFIG
-        self._source_scopes: dict[int, str] = {}
-        self._manual_annotations: tuple[ManualAnnotation, ...] = ()
-        self._synthetic_demo = False
-        self._state = self._build_state(
-            banner="就绪 · 请显式选择文件、粘贴文本或加载合成 504 示例（启动时不读取剪贴板或历史）"
-        )
-        self._emit()
+        # A caller may clear the public session and immediately switch query
+        # modes, before the next render could discard the previous drafts.
+        self._session = PrepareSession(on_clear=self._on_session_clear)
+        self._closed = False
+        self._displayed_snapshot: VerifiedSnapshot | None = None
+        self._displayed_report: AuditReport | None = None
+        self._reset_view()
+        self._refresh("就绪 · 请显式选择文件、粘贴文本或加载合成 504 示例（启动时不读取剪贴板或历史）")
 
     @property
     def state(self) -> DesktopViewState:
+        if (
+            self._session.input_revision != self._state.input_revision
+            or self._session.policy_revision != self._state.policy_revision
+            or self._session.busy != self._state.busy
+            or self.active_snapshot is not self._displayed_snapshot
+            or self.last_report is not self._displayed_report
+        ):
+            self._reset_feedback()
+            self._refresh("会话状态已更新 · 已同步当前核验结果")
         return self._state
 
     @property
@@ -286,31 +336,79 @@ class DesktopAppController:
     @property
     def query(self) -> LocalDiagnosticQuery:
         """Current local-only diagnostic query configuration."""
-        return self._query
+        return self._session.query
 
     def _emit(self) -> None:
         if not self._closed and self._view is not None:
             self._view.render(self._state)
 
-    def _rebuild_sources(self, *, synthetic_demo: bool = False) -> None:
-        requests = [
-            paste_input(entry.raw_text, declared_kind=entry.declared_kind)
-            for entry in self._entries
-        ]
-        if requests:
-            built = read_sources(requests, question=self._session.question)
-            self._entries = [
-                SourceEntry(
-                    label=entry.label,
-                    declared_kind=entry.declared_kind,
-                    raw_text=entry.raw_text,
-                    source_obj=src,
-                )
-                for entry, src in zip(self._entries, built)
-            ]
-            self._session.set_sources(built, synthetic_demo=synthetic_demo)
-        else:
-            self._session.set_sources((), synthetic_demo=False)
+    def _reset_view(self) -> None:
+        self._entries: tuple[SourceEntry, ...] = ()
+        self._entry_sources: tuple[Source, ...] = ()
+        self._active_source_index = 0
+        self._default_input_kind = InputKind.UNKNOWN
+        self._raw_view_visible = False
+        self._status_input_text = "504"
+        self._modules_input_text = ""
+        self._reset_feedback()
+
+    def _on_session_clear(self) -> None:
+        self._reset_view()
+        self._refresh("会话已清空 · 未读取剪贴板")
+
+    def _leave_demo_context(self) -> None:
+        if self._session.question == DEMO_QUESTION:
+            self._session.set_question("")
+        if self._session.allowed_basenames == DEMO_ALLOWED_BASENAMES:
+            self._session.set_policy(allowed_basenames=())
+
+    def _set_sources(
+        self, sources: Sequence[Source], entries: tuple[SourceEntry, ...], *, synthetic_demo: bool = False,
+    ) -> None:
+        if self._session.synthetic_demo and not synthetic_demo:
+            self._leave_demo_context()
+        self._session.set_sources(sources, synthetic_demo=synthetic_demo)
+        self._entry_sources = self._session.sources
+        self._entries = entries
+
+    def _source_entries(self) -> tuple[SourceEntry, ...]:
+        """Keep paths and labels only for sources still present in the public session."""
+        sources = self._session.sources
+        if sources is self._entry_sources:
+            return self._entries
+        if not sources:
+            self._reset_view()
+            return ()
+        self._entries = tuple(
+            self._entries[i] if i < len(self._entry_sources) and self._entry_sources[i] is source
+            else SourceEntry(source.label)
+            for i, source in enumerate(sources)
+        )
+        self._entry_sources = sources
+        self._active_source_index = min(self._active_source_index, len(sources) - 1)
+        self._raw_view_visible = False
+        self._default_input_kind = sources[0].declared_kind
+        return self._entries
+
+    def _reset_feedback(self) -> None:
+        self._last_export_result: ExportResult | None = None
+        self._last_failed_dest: Path | None = None
+        self._difference_override: str | None = None
+
+    def _refresh(self, banner: str) -> DesktopViewState:
+        if self.active_snapshot is not self._displayed_snapshot:
+            self._last_export_result = None
+            self._last_failed_dest = None
+        self._state = self._build_state(banner=banner)
+        self._displayed_report = self.last_report
+        self._emit()
+        return self._state
+
+    def _reset_session_for_new_input(self) -> None:
+        envelope = self._session.envelope_format
+        self._session.clear()
+        if envelope is not self._session.envelope_format:
+            self._session.set_envelope_format(envelope)
 
     def _clear_sources_after_ingest_error(
         self,
@@ -319,31 +417,24 @@ class DesktopAppController:
         source_index: int | None = None,
     ) -> DesktopViewState:
         """Clear stale input and expose only a fixed, source-indexed error."""
-        self._entries.clear()
-        self._source_file_paths.clear()
-        self._synthetic_demo = False
         self._active_source_index = 0
         self._raw_view_visible = False
-        self._session.set_sources((), synthetic_demo=False)
+        self._set_sources((), ())
         where = f"来源 {source_index}" if source_index is not None else "来源集合"
         return self._invalidate_ui(
             f"{where} 输入内容无效或超过限制（{code}）· 旧快照已作废，请修正后重试"
         )
 
-    def _build_state(
-        self,
-        *,
-        banner: str,
-        report: AuditReport | None = None,
-        snapshot: VerifiedSnapshot | None = None,
-    ) -> DesktopViewState:
-        labels = tuple(e.label for e in self._entries)
-        kinds = tuple(e.declared_kind for e in self._entries)
-        active_idx = min(self._active_source_index, len(self._entries) - 1) if self._entries else 0
+    def _build_state(self, *, banner: str) -> DesktopViewState:
+        report = self._session.last_report
+        snapshot = self.active_snapshot
+        labels = tuple(e.label for e in self._source_entries())
+        kinds = tuple(source.declared_kind for source in self._session.sources)
+        active_idx = self._active_source_index
         raw_text = (
-            self._entries[active_idx].raw_text
-            if (self._raw_view_visible and self._entries)
-            else ("[原值默认隐藏：点击“按需查看原文”后仅本地展示]" if self._entries else "")
+            self._session.sources[active_idx].raw_text
+            if (self._raw_view_visible and labels)
+            else ("[原值默认隐藏：点击“按需查看原文”后仅本地展示]" if labels else "")
         )
 
         if report is None:
@@ -352,7 +443,7 @@ class DesktopAppController:
             coverage_status = SectionStatus.NA
             privacy_summary = "待核验"
             utility_summary = "待核验"
-            coverage_summary = f"已加载 {len(self._entries)} 份来源（尚未核验）" if self._entries else "未选择来源"
+            coverage_summary = f"已加载 {len(labels)} 份来源（尚未核验）" if labels else "未选择来源"
             issues: tuple[ActionableIssue, ...] = ()
             exit_code: int | None = None
         else:
@@ -372,121 +463,38 @@ class DesktopAppController:
             )
             exit_code = int(report.exit_code)
 
-        approved = (
-            not self._closed
-            and not self._busy
-            and self._query_error is None
-            and snapshot is not None
-            and self._session.is_snapshot_valid(snapshot)
-        )
-        preview = snapshot.to_text() if approved and snapshot is not None else ""
-
-        # Local-only clue projection is derived from the immutable verified
-        # payload.  It is deliberately kept out of ``preview`` and export
-        # bytes.  Mapping traceback exceptions to their frame line gives the
-        # user a useful physical source coordinate without exposing raw input.
-        retained: list[str] = []
+        approved = not self._closed and self._session.is_snapshot_valid(snapshot)
+        preview, retained = "", ()
         if approved and snapshot is not None:
-            try:
-                parsed = parse_candidate_bytes(snapshot.payload_bytes)
-                frame_lines: dict[tuple[int, int], int] = {}
-                for rec in parsed.records:
-                    if rec.kind is RecordKind.TRACEBACK_FRAME:
-                        chain = rec.fields.get("chain_index")
-                        line = rec.fields.get("line")
-                        if type(chain) is int and type(line) is int:
-                            frame_lines[(rec.source, chain)] = line
-                if self._query.kind is QueryKind.MISSING_MODULE:
-                    for rec in parsed.records:
-                        if rec.kind is not RecordKind.TRACEBACK_EXCEPTION:
-                            continue
-                        module = rec.fields.get("missing_module")
-                        chain = rec.fields.get("chain_index")
-                        if type(module) is str and type(chain) is int:
-                            line = frame_lines.get((rec.source, chain))
-                            where = f"来源 {rec.source}"
-                            if line is not None:
-                                where += f" · 第 {line} 行"
-                            retained.append(f"{where} · 缺包 {module}")
-                else:
-                    target = (
-                        self._query.status_filter
-                        if self._query.kind is QueryKind.HTTP_STATUS
-                        else 504
-                    )
-                    target_requests = {
-                        rec.fields.get("request")
-                        for rec in parsed.records
-                        if rec.kind is RecordKind.REQUEST_GATEWAY
-                        and rec.fields.get("status") == target
-                        and rec.fields.get("request") is not None
-                    }
-                    for rec in parsed.records:
-                        fields = rec.fields
-                        if rec.kind is RecordKind.REQUEST_RECORD:
-                            line = fields.get("line")
-                            if fields.get("status") == target and type(line) is int:
-                                label = fields.get("event") or fields.get("error") or "HTTP 关联事件"
-                                retained.append(
-                                    f"来源 {rec.source} · 第 {line} 行 · {label} (HTTP {target})"
-                                )
-                        elif rec.kind is RecordKind.REQUEST_APP:
-                            line = fields.get("line")
-                            req = fields.get("request")
-                            matched_gateway = req in target_requests
-                            matched_direct = fields.get("status") == target
-                            status = fields.get("status")
-                            if (
-                                type(line) is int
-                                and (matched_gateway or matched_direct)
-                                and (status is None or status == target)
-                            ):
-                                label = fields.get("event") or fields.get("error") or "HTTP 关联事件"
-                                retained.append(
-                                    f"来源 {rec.source} · 第 {line} 行 · {label} (HTTP {target})"
-                                )
-                if not retained:
-                    for rec in parsed.records:
-                        fields = rec.fields
-                        if rec.kind is RecordKind.TERMINAL_LINE:
-                            line = fields.get("line")
-                            if type(line) is int:
-                                detail = fields.get("error") or fields.get("status") or fields.get("text") or "终端线索"
-                                retained.append(f"来源 {rec.source} · 第 {line} 行 · {detail}")
-                        elif rec.kind is RecordKind.TRACEBACK_EXCEPTION:
-                            chain = fields.get("chain_index")
-                            if type(chain) is int:
-                                line = frame_lines.get((rec.source, chain))
-                                where = f"来源 {rec.source}"
-                                if line is not None:
-                                    where += f" · 第 {line} 行"
-                                retained.append(f"{where} · {fields.get('exception_type', '异常线索')}")
-            except Exception:
-                retained = []
+            if snapshot is self._displayed_snapshot:
+                preview, retained = self._state.preview_text, self._state.retained_clues
+            else:
+                preview = snapshot.to_text()
+                retained = _retained_clues(parse_candidate_bytes(snapshot.payload_bytes).records, self.query)
+        self._displayed_snapshot = snapshot if approved else None
+
         query_summary = "默认 504 最小化"
-        if self._query.kind is QueryKind.HTTP_STATUS:
-            query_summary = f"HTTP 状态 {self._query.status_filter}"
-        elif self._query.kind is QueryKind.MISSING_MODULE:
-            query_summary = f"Python 缺包（已授权 {len(self._query.allowed_modules)} 个模块）"
+        if self._session.query_error is not None:
+            query_summary = "查询条件无效"
+        elif self._session.query.kind is QueryKind.HTTP_STATUS:
+            self._status_input_text = str(self._session.query.status_filter)
+            query_summary = f"HTTP 状态 {self._session.query.status_filter}"
+        elif self._session.query.kind is QueryKind.MISSING_MODULE:
+            if self._parse_modules(self._modules_input_text) != self.query.allowed_modules:
+                self._modules_input_text = ", ".join(sorted(self.query.allowed_modules))
+            query_summary = f"Python 缺包（已授权 {len(self._session.query.allowed_modules)} 个模块）"
         first_difference = self._difference_override or "无"
         fail_issue = next((i for i in issues if i.severity == "fail"), None)
         if fail_issue is not None and self._difference_override is None:
-            location = []
-            if fail_issue.source is not None:
-                location.append(f"来源 {fail_issue.source}")
-            if fail_issue.line is not None:
-                location.append(f"第 {fail_issue.line} 行")
-            elif fail_issue.record is not None:
-                location.append(f"第 {fail_issue.record} 条")
             first_difference = (
-                f"{' · '.join(location) or '候选记录'} · {fail_issue.code} · "
+                f"{_issue_location(fail_issue) or '候选记录'} · {fail_issue.code} · "
                 "候选内容与来源期望不符，请核对该位置。"
             )
         next_step = ""
         if report is not None and report.exit_code == ExitCode.REVIEW:
-            if self._query.kind is QueryKind.HTTP_STATUS:
+            if self._session.query.kind is QueryKind.HTTP_STATUS:
                 next_step = "请检查状态码是否与日志匹配，再重新核验。"
-            elif self._query.kind is QueryKind.MISSING_MODULE:
+            elif self._session.query.kind is QueryKind.MISSING_MODULE:
                 next_step = "请确认模块名已在本地允许清单中授权，或删除未覆盖段后重新核验。"
             else:
                 next_step = "请补充或修正本地线索后重新核验，再导出。"
@@ -494,9 +502,9 @@ class DesktopAppController:
         return DesktopViewState(
             input_revision=self._session.input_revision,
             policy_revision=self._session.policy_revision,
-            busy=self._busy,
+            busy=self._session.busy,
             closed=self._closed,
-            envelope_format=self._envelope_format,
+            envelope_format=self._session.envelope_format,
             active_source_index=active_idx,
             source_labels=labels,
             source_kinds=kinds,
@@ -518,60 +526,37 @@ class DesktopAppController:
             clipboard_history_notice=CLIPBOARD_HISTORY_WARNING,
             last_export_result=self._last_export_result,
             input_kind=self._default_input_kind,
-            query_mode=self._query.kind.value,
+            query_mode=self._session.query.kind.value,
             query_summary=query_summary,
-            retained_clues=tuple(retained),
+            retained_clues=retained,
             first_difference=first_difference,
             next_step_guidance=next_step,
-            query_error=self._query_error,
+            query_error=self._session.query_error,
+            question_error=self._session.question_error,
             status_input_text=self._status_input_text,
             modules_input_text=self._modules_input_text,
         )
 
     def _invalidate_ui(self, banner: str) -> DesktopViewState:
-        self._busy = False
-        self._last_export_result = None
-        self._difference_override = None
-        self._last_failed_action = None
-        self._last_failed_dest = None
-        self._state = self._build_state(banner=banner, report=None, snapshot=None)
-        self._emit()
-        return self._state
+        self._reset_feedback()
+        return self._refresh(banner)
 
     def load_demo(self, *, run_verify: bool = True) -> DesktopViewState:
-        """Load bundled synthetic 504 sources and route through the exact same PrepareSession."""
-        # The bundled demo is intentionally the legacy default workflow.
-        self._query = LocalDiagnosticQuery()
-        self._query_error = None
-        self._status_input_text = "504"
-        self._modules_input_text = ""
-        self._allowed_basenames = frozenset({"client.py"})
-        self._config = DEFAULT_REQUEST_CONFIG
-        self._source_scopes = {}
-        self._manual_annotations = ()
-        self._synthetic_demo = True
-        self._session.set_query(self._query)
-        self._source_file_paths.clear()
-        gw_path = BUNDLED_CASE504_DIR / "gateway.jsonl"
-        app_path = BUNDLED_CASE504_DIR / "app.jsonl"
-        gw_text = gw_path.read_text(encoding="utf-8")
-        app_text = app_path.read_text(encoding="utf-8")
-        built = read_sources(
-            [
-                file_input(gw_path, declared_kind=InputKind.REQUEST_JSONL),
-                file_input(app_path, declared_kind=InputKind.REQUEST_JSONL),
-            ],
-            question=DEMO_QUESTION,
-        )
-        self._entries = [
-            SourceEntry("来源 1 · gateway.jsonl (合成)", InputKind.REQUEST_JSONL, gw_text, built[0]),
-            SourceEntry("来源 2 · app.jsonl (合成)", InputKind.REQUEST_JSONL, app_text, built[1]),
-        ]
-        self._active_source_index = 0
-        self._session.set_sources(built, synthetic_demo=True)
+        """Load an independent demo without inheriting bindings, drafts or local policy."""
+        self._reset_session_for_new_input()
+        paths = (BUNDLED_CASE504_DIR / "gateway.jsonl", BUNDLED_CASE504_DIR / "app.jsonl")
+        try:
+            sources = read_sources(
+                [file_input(path, declared_kind=InputKind.REQUEST_JSONL) for path in paths],
+                question=DEMO_QUESTION,
+            )
+        except ContractError as exc:
+            return self._clear_sources_after_ingest_error(exc.code, source_index=exc.source)
+        entries = tuple(SourceEntry(f"来源 {i} · {path.name} (合成)", path) for i, path in enumerate(paths, 1))
+        self._session.set_policy(allowed_basenames={"client.py"})
+        self._set_sources(sources, entries, synthetic_demo=True)
         self._session.set_question(DEMO_QUESTION)
-        self._session.set_policy(allowed_basenames={"client.py"}, manual_annotations=())
-        self._invalidate_ui("已加载合成 504 示例，正在通过真实核验服务检查…")
+        self._refresh("已加载合成 504 示例 · 请核验后导出")
         if run_verify:
             self.run_prepare_sync()
         return self._state
@@ -584,74 +569,39 @@ class DesktopAppController:
     ) -> DesktopViewState:
         """Load explicitly selected files via FilePickerAdapter + bounded ingest."""
         if self._file_picker is None:
-            return self._state
+            return self.state
         picked = tuple(self._file_picker.pick_files())
         if not picked:
-            return self._state
+            return self.state
+        if self._session.synthetic_demo:
+            self._reset_session_for_new_input()
         if len(picked) > MAX_SOURCES:
             return self._clear_sources_after_ingest_error(
                 "source_limit_exceeded", source_index=MAX_SOURCES + 1
             )
 
-        # Revoke any previous snapshot before attempting a new explicit input.
-        self._session.set_sources((), synthetic_demo=False)
         paths = [Path(p) for p in picked]
-        raw_texts: list[str] = []
-        chosen_kinds: list[InputKind] = []
-        checked_sources: list[Source] = []
         try:
-            question_bytes = len(self._session.question.encode("utf-8"))
-        except UnicodeError:
-            question_bytes = 0
-        remaining_bytes = MAX_TOTAL_INPUT_BYTES - question_bytes
-        if remaining_bytes < 0:
-            return self._clear_sources_after_ingest_error("input_limit_exceeded")
-        for idx, path in enumerate(paths, 1):
-            requested_kind = (
-                declared_kinds[0]
-                if declared_kinds is not None and len(declared_kinds) == 1
-                else declared_kinds[idx - 1]
-                if declared_kinds is not None and idx - 1 < len(declared_kinds)
-                else InputKind.UNKNOWN
+            sources = read_sources(
+                [file_input(path) for path in paths],
+                question="" if self._session.question_error else self._session.question,
             )
-            try:
-                # The bounded ingest layer performs the only file read.  This
-                # preflight gives us a stable source index for decode/limit errors.
-                checked = read_sources([file_input(path, declared_kind=InputKind.UNKNOWN)])[0]
-            except ContractError as exc:
-                return self._clear_sources_after_ingest_error(exc.code, source_index=idx)
-            except (OSError, ValueError):
-                return self._clear_sources_after_ingest_error("source_read_error", source_index=idx)
-            if checked.byte_length > remaining_bytes:
-                return self._clear_sources_after_ingest_error("input_limit_exceeded", source_index=idx)
-            remaining_bytes -= checked.byte_length
-            checked_sources.append(checked)
-            raw_text = checked.raw_text
-            kind = requested_kind if requested_kind is not InputKind.UNKNOWN else _guess_kind_for_path(path, raw_text)
-            raw_texts.append(raw_text)
-            chosen_kinds.append(kind)
-
-        # The per-file bounded reads above are the sole disk reads. Re-label and
-        # re-number those validated Source objects for the selected source set.
-        built = tuple(
-            replace(src, source_id=index, label=f"source-{index}", declared_kind=kind)
-            for index, (src, kind) in enumerate(zip(checked_sources, chosen_kinds), 1)
-        )
-        self._entries = [
-            SourceEntry(
-                label=f"已选来源 {idx}",
-                declared_kind=kind,
-                raw_text=text,
-                source_obj=src,
-            )
-            for idx, (kind, text, src) in enumerate(zip(chosen_kinds, raw_texts, built), 1)
-        ]
-        self._source_file_paths = paths
+            kinds = list(declared_kinds or ())
+            if len(kinds) == 1:
+                kinds *= len(paths)
+            built = []
+            for index, (path, src) in enumerate(zip(paths, sources)):
+                kind = kinds[index] if index < len(kinds) else InputKind.UNKNOWN
+                if kind is InputKind.UNKNOWN:
+                    kind = _guess_kind_for_path(path, src.raw_text)
+                built.append(replace(src, declared_kind=kind))
+            entries = tuple(SourceEntry(f"已选来源 {i}", path) for i, path in enumerate(paths, 1))
+            self._set_sources(built, entries)
+        except ContractError as exc:
+            return self._clear_sources_after_ingest_error(exc.code, source_index=exc.source)
         self._active_source_index = 0
-        self._synthetic_demo = False
-        self._session.set_sources(built, synthetic_demo=False)
-        if chosen_kinds:
-            self._default_input_kind = chosen_kinds[0]
+        self._raw_view_visible = False
+        self._default_input_kind = built[0].declared_kind
         self._invalidate_ui(f"已加载 {len(built)} 份显式来源 · 请核验后导出")
         if run_verify:
             self.run_prepare_sync()
@@ -664,120 +614,83 @@ class DesktopAppController:
         declared_kind: InputKind | None = None,
         label: str | None = None,
     ) -> DesktopViewState:
-        """Add an explicitly pasted source and immediately invalidate prior approval."""
-        if declared_kind is None:
-            declared_kind = self._default_input_kind
-        idx = len(self._entries) + 1
-        self._session.set_sources((), synthetic_demo=False)
-        candidate_entries = [
-            *self._entries,
-            SourceEntry(
-                label=label or f"粘贴来源 {idx}",
-                declared_kind=declared_kind,
-                raw_text=text,
-                source_obj=None,  # type: ignore[arg-type]
-            ),
-        ]
-        try:
-            built = read_sources(
-                [paste_input(entry.raw_text, declared_kind=entry.declared_kind) for entry in candidate_entries],
-                question=self._session.question,
-            )
-        except ContractError as exc:
-            return self._clear_sources_after_ingest_error(exc.code, source_index=exc.source)
-        except (OSError, ValueError):
-            return self._clear_sources_after_ingest_error("source_read_error")
-        self._entries = [
-            SourceEntry(entry.label, entry.declared_kind, entry.raw_text, src)
-            for entry, src in zip(candidate_entries, built)
-        ]
-        self._active_source_index = len(self._entries) - 1
-        self._synthetic_demo = False
-        self._session.set_sources(built, synthetic_demo=False)
-        return self._invalidate_ui("已新增来源 · 旧快照已失效，请重新核验")
+        if self._session.synthetic_demo:
+            self._reset_session_for_new_input()
+        index = len(self._source_entries())
+        if index >= MAX_SOURCES:
+            return self._clear_sources_after_ingest_error("source_limit_exceeded", source_index=index + 1)
+        kind = self._default_input_kind if declared_kind is None else declared_kind
+        return self._set_source_text(index, text, kind, "已新增来源 · 旧快照已失效，请重新核验", label=label)
 
-    def set_input_kind(self, declared_kind: InputKind | str) -> DesktopViewState:
-        """Change the declared input kind for all current sources and revoke approval."""
+    def _set_source_text(
+        self, index: int, text: str, kind: InputKind, banner: str, *, label: str | None = None,
+    ) -> DesktopViewState:
+        sources = list(self._session.sources)
+        entries = self._source_entries()
+        if index == len(sources):
+            entries = (*entries, SourceEntry(label or f"粘贴来源 {index + 1}"))
         try:
-            kind = declared_kind if isinstance(declared_kind, InputKind) else InputKind(declared_kind)
-        except (TypeError, ValueError):
-            return self._clear_sources_after_ingest_error("invalid_input_kind")
-        self._default_input_kind = kind
-        self._synthetic_demo = False
-        if not self._entries:
-            self._session.set_sources((), synthetic_demo=False)
-            return self._invalidate_ui(f"输入类型已切换为 {kind} · 可继续输入来源")
-        old_entries = self._entries
-        self._entries = [replace(entry, declared_kind=kind) for entry in old_entries]
-        self._session.set_sources((), synthetic_demo=False)
-        try:
-            self._rebuild_sources(synthetic_demo=False)
-        except ContractError as exc:
-            return self._clear_sources_after_ingest_error(exc.code)
-        return self._invalidate_ui(f"输入类型已切换为 {kind} · 旧快照已失效，请重新核验")
-
-    def edit_source(self, index: int, new_text: str) -> DesktopViewState:
-        """Modify a source's text and immediately revoke copy/save approval."""
-        if not self._entries:
-            return self.add_pasted_source(new_text)
-        if index < 0 or index >= len(self._entries):
-            raise IndexError("source index out of range")
-        old = self._entries[index]
-        self._entries[index] = SourceEntry(
-            label=old.label,
-            declared_kind=old.declared_kind,
-            raw_text=new_text,
-            source_obj=old.source_obj,
-        )
-        self._active_source_index = index
-        self._synthetic_demo = False
-        self._synthetic_demo = False
-        # Revoke the old snapshot before reparsing user-controlled text. If the
-        # edit is malformed or exceeds an input limit, it must not leave the
-        # previous successful snapshot exportable.
-        self._session.set_sources((), synthetic_demo=False)
-        try:
-            self._rebuild_sources(synthetic_demo=False)
+            source, = read_sources([paste_input(text, declared_kind=kind)])
+            sources[index:index + 1] = [replace(source, source_id=index + 1, label=f"source-{index + 1}")]
+            self._set_sources(sources, entries)
         except ContractError as exc:
             return self._clear_sources_after_ingest_error(exc.code, source_index=index + 1)
-        return self._invalidate_ui("输入内容已修改 · 已立即禁止复制与另存，请重新核验")
+        self._active_source_index = index
+        return self._invalidate_ui(banner)
+
+    def set_input_kind(self, declared_kind: InputKind | str) -> DesktopViewState:
+        """A type change reuses the exact text and byte boundaries already ingested."""
+        try:
+            kind = InputKind(declared_kind)
+        except (TypeError, ValueError):
+            return self._clear_sources_after_ingest_error("invalid_input_kind")
+        sources = [replace(src, declared_kind=kind) for src in self._session.sources]
+        self._set_sources(sources, self._source_entries())
+        self._default_input_kind = kind
+        return self._invalidate_ui(f"输入类型已切换为 {kind} · 请重新核验")
+
+    def edit_source(self, index: int, new_text: str) -> DesktopViewState:
+        if not self._session.sources:
+            return self.add_pasted_source(new_text)
+        if not 0 <= index < len(self._session.sources):
+            raise IndexError("source index out of range")
+        return self._set_source_text(
+            index, new_text, self._session.sources[index].declared_kind, "输入内容已修改 · 请重新核验",
+        )
 
     def remove_source(self, index: int) -> DesktopViewState:
-        """Delete one source and immediately invalidate prior approval."""
-        if index < 0 or index >= len(self._entries):
+        if not 0 <= index < len(self._session.sources):
             raise IndexError("source index out of range")
-        del self._entries[index]
-        if index < len(self._source_file_paths):
-            del self._source_file_paths[index]
-        self._active_source_index = max(0, min(self._active_source_index, len(self._entries) - 1))
-        self._synthetic_demo = False
-        self._rebuild_sources(synthetic_demo=False)
+        entries = self._source_entries()
+        sources = list(self._session.sources)
+        del sources[index]
+        for i in range(index, len(sources)):
+            sources[i] = replace(sources[i], source_id=i + 1, label=f"source-{i + 1}")
+        self._set_sources(sources, entries[:index] + entries[index + 1:])
+        self._active_source_index = max(0, min(self._active_source_index, len(sources) - 1))
         return self._invalidate_ui("已删除来源 · 旧结论与快照已立即失效")
 
     def select_source(self, index: int) -> DesktopViewState:
-        if not self._entries:
-            return self._state
-        if index < 0 or index >= len(self._entries):
+        if not self._session.sources:
+            return self.state
+        if index < 0 or index >= len(self._session.sources):
             raise IndexError("source index out of range")
         self._active_source_index = index
         # Revoke the underlying session snapshot, not only the rendered view.
-        self._session.set_sources(self._session.sources, synthetic_demo=False)
+        self._session.set_sources(self._session.sources, synthetic_demo=self._session.synthetic_demo)
         return self._invalidate_ui("已切换来源 · 旧快照已失效，请重新核验")
 
     def set_raw_view_visible(self, visible: bool) -> DesktopViewState:
         """Toggle on-demand raw source viewing locally without changing approval."""
+        banner = self.state.status_banner
         self._raw_view_visible = bool(visible)
-        self._state = self._build_state(
-            banner=self._state.status_banner,
-            report=self._session.last_report,
-            snapshot=self._session.active_snapshot,
-        )
-        self._emit()
-        return self._state
+        return self._refresh(banner)
 
     def edit_question(self, new_question: str) -> DesktopViewState:
-        """Edit question/title and immediately revoke approval."""
-        self._session.set_question(new_question)
+        try:
+            self._session.set_question(new_question)
+        except ContractError as exc:
+            return self._invalidate_ui(f"问题标题无效（{exc.code}）· 旧快照已作废，请修正后重新核验")
         return self._invalidate_ui("问题标题已修改 · 已立即禁止复制与另存，请重新核验")
 
     def set_query_mode(self, mode: str | QueryKind) -> DesktopViewState:
@@ -795,38 +708,11 @@ class DesktopAppController:
                 kind = aliases[raw_mode] if raw_mode in aliases else QueryKind(raw_mode)
         except (TypeError, ValueError):
             return self._set_query_error("invalid_query_mode", "本地查询模式无效，旧快照已作废")
-        if kind is QueryKind.DEFAULT:
-            query = LocalDiagnosticQuery()
-        elif kind is QueryKind.HTTP_STATUS:
-            self._query = LocalDiagnosticQuery(kind, status_filter=504)
-            try:
-                status = self._parse_status(self._status_input_text)
-            except ValueError:
-                return self._set_query_error("invalid_status_filter", "状态码无效（请输入 100..599），旧快照已作废")
-            query = LocalDiagnosticQuery(kind, status_filter=status)
-        else:
-            self._query = LocalDiagnosticQuery(kind, allowed_modules=frozenset())
-            try:
-                modules = self._parse_modules(self._modules_input_text)
-                query = LocalDiagnosticQuery(kind, allowed_modules=modules)
-            except (ValueError, ContractError):
-                return self._set_query_error("invalid_allowed_modules", "允许模块名无效，请使用点分 Python 标识符，旧快照已作废")
-        self._query = query
-        self._query_error = None
-        self._session.set_query(query)
-        return self._invalidate_ui("本地查询模式已修改 · 旧快照已失效")
-
-    @staticmethod
-    def _parse_status(status: int | str) -> int:
-        if type(status) is int:
-            value = status
-        elif type(status) is str and re.fullmatch(r"[0-9]+", status):
-            value = int(status)
-        else:
-            raise ValueError("invalid status")
-        if not 100 <= value <= 599:
-            raise ValueError("invalid status")
-        return value
+        if kind is QueryKind.HTTP_STATUS:
+            return self.set_http_status(self._status_input_text)
+        if kind is QueryKind.MISSING_MODULE:
+            return self.set_allowed_modules(self._modules_input_text)
+        return self.set_local_query(LocalDiagnosticQuery())
 
     @staticmethod
     def _parse_modules(modules: Collection[str] | str) -> frozenset[str]:
@@ -837,23 +723,22 @@ class DesktopAppController:
         return frozenset(names)
 
     def _set_query_error(self, code: str, message: str) -> DesktopViewState:
-        self._query_error = code
         if code == "invalid_status_filter":
-            self._query = LocalDiagnosticQuery(QueryKind.HTTP_STATUS, status_filter=504)
+            query = LocalDiagnosticQuery(QueryKind.HTTP_STATUS, status_filter=504)
         elif code == "invalid_allowed_modules":
-            self._query = LocalDiagnosticQuery(QueryKind.MISSING_MODULE, allowed_modules=frozenset())
-        self._session.set_query(self._query)
+            query = LocalDiagnosticQuery(QueryKind.MISSING_MODULE, allowed_modules=frozenset())
+        else:
+            query = self._session.query
+        self._session.set_query(query, error=code)
         return self._invalidate_ui(message)
 
     def set_http_status(self, status: int | str) -> DesktopViewState:
         self._status_input_text = str(status)
         try:
-            parsed = self._parse_status(status)
+            parsed = int(status) if type(status) is str and re.fullmatch(r"[0-9]+", status) else status
             query = LocalDiagnosticQuery(QueryKind.HTTP_STATUS, status_filter=parsed)
         except (ValueError, ContractError):
             return self._set_query_error("invalid_status_filter", "状态码无效（请输入 100..599），旧快照已作废")
-        self._query = query
-        self._query_error = None
         self._session.set_query(query)
         return self._invalidate_ui("本地状态条件已修改 · 旧快照已失效")
 
@@ -862,20 +747,12 @@ class DesktopAppController:
         try:
             parsed = self._parse_modules(modules)
             query = LocalDiagnosticQuery(QueryKind.MISSING_MODULE, allowed_modules=parsed)
-        except ContractError:
+        except (ContractError, TypeError):
             return self._set_query_error("invalid_allowed_modules", "允许模块名无效，请使用点分 Python 标识符，旧快照已作废")
-        self._query = query
-        self._query_error = None
         self._session.set_query(query)
         return self._invalidate_ui("本地模块授权已修改 · 旧快照已失效")
 
     def set_local_query(self, query: LocalDiagnosticQuery) -> DesktopViewState:
-        self._query_error = None
-        self._query = query
-        if query.kind is QueryKind.HTTP_STATUS and query.status_filter is not None:
-            self._status_input_text = str(query.status_filter)
-        elif query.kind is QueryKind.MISSING_MODULE:
-            self._modules_input_text = ", ".join(sorted(query.allowed_modules))
         self._session.set_query(query)
         return self._invalidate_ui("本地查询条件已修改 · 旧快照已失效")
 
@@ -889,35 +766,6 @@ class DesktopAppController:
         return self._set_query_error(code, message)
 
     @staticmethod
-    def _http_app_line_counts(records, target_status: int) -> Counter[tuple[int, int]]:
-        target_requests = {
-            record.fields.get("request")
-            for record in records
-            if record.kind == str(RecordKind.REQUEST_GATEWAY)
-            and record.fields.get("status") == target_status
-            and record.fields.get("request") is not None
-        }
-        counts: Counter[tuple[int, int]] = Counter()
-        for record in records:
-            fields = record.fields
-            if record.kind == str(RecordKind.REQUEST_RECORD):
-                line = fields.get("line")
-                if fields.get("status") == target_status and type(line) is int:
-                    counts[(record.source, line)] += 1
-            elif record.kind == str(RecordKind.REQUEST_APP):
-                line = fields.get("line")
-                linked = fields.get("request") in target_requests
-                direct = fields.get("status") == target_status
-                status = fields.get("status")
-                if (
-                    type(line) is int
-                    and (linked or direct)
-                    and (status is None or status == target_status)
-                ):
-                    counts[(record.source, line)] += 1
-        return counts
-
-    @staticmethod
     def _source_http_app_line_counts(
         sources: Sequence[Source],
         config: RequestJSONLConfig,
@@ -926,6 +774,7 @@ class DesktopAppController:
     ) -> Counter[tuple[int, int]]:
         """Derive target-status source lines directly from ingested JSONL."""
         counts: Counter[tuple[int, int]] = Counter()
+        targets = set()
         source_records = []
         for source in sources:
             if source.declared_kind is not InputKind.REQUEST_JSONL:
@@ -934,142 +783,80 @@ class DesktopAppController:
             if adapted.status is SectionStatus.ERROR:
                 continue
             for record in adapted.records:
-                fields = dict(record.public_fields)
-                request = next(
-                    (record.raw_fields.get(name) for name in config.request_fields if name in record.raw_fields),
-                    None,
-                )
-                if type(request) in (str, int) and request != "":
-                    fields["request"] = request
-                if "status" in fields and "event" not in fields and "line" not in fields:
-                    kind = RecordKind.REQUEST_GATEWAY
-                elif "event" in fields or "line" in fields:
-                    kind = RecordKind.REQUEST_APP
-                else:
-                    kind = RecordKind.REQUEST_RECORD
-                scope = source_scopes.get(record.location.source, "shared")
-                source_records.append((scope, kind, fields, record.location.source))
-
-        target_requests = {
-            (scope, fields["request"])
-            for scope, kind, fields, _source_id in source_records
-            if kind is RecordKind.REQUEST_GATEWAY
-            and fields.get("status") == target_status
-            and "request" in fields
-        }
-
-        for scope, kind, fields, source_id in source_records:
-            if kind not in (RecordKind.REQUEST_APP, RecordKind.REQUEST_RECORD):
-                continue
-            line = fields.get("line")
-            status = fields.get("status")
-            linked = (scope, fields.get("request")) in target_requests
-            direct = status == target_status
-            if (
-                type(line) is int
-                and (linked or direct)
-                and (status is None or status == target_status)
-            ):
+                fields = record.public_fields
+                scope = source_scopes.get(source.source_id, "shared")
+                request = record.resolved_fields.get("request")
+                key = (scope, request) if request is not None else None
+                status = fields.get("status")
+                if status == target_status and "event" not in fields and "line" not in fields and key is not None:
+                    targets.add(key)
+                if "line" in fields:
+                    source_records.append((source.source_id, fields["line"], status, key))
+        for source_id, line, status, key in source_records:
+            if status == target_status or (status is None and key in targets):
                 counts[(source_id, line)] += 1
         return counts
 
-    def _external_difference(self, candidate: bytes, outcome) -> str:
-        issues = list(outcome.report.issues)
-        ranked = sorted(
-            issues,
-            key=lambda issue: (
-                0 if issue.severity == "error" else
-                1 if issue.severity == "fail" and issue.section == "privacy" else
-                2 if issue.severity == "fail" and issue.section == "utility" else
-                3 if issue.severity == "review" else 4
-            ),
+    def _http_difference(self, outcome: AuditOutcome, code: str) -> str | None:
+        target = self.query.status_filter or 504
+        actual = Counter((source, line) for source, line, _ in _http_clues(outcome.parsed_candidate.records, target))
+        expected = self._source_http_app_line_counts(
+            self._session.sources, self._session.config, target, self._session.source_scopes,
         )
-        if not ranked:
+        extra = actual - expected
+        if not extra:
+            return None
+        source, line = next(iter(extra))
+        missing = next((value for sid, value in expected - actual if sid == source), None)
+        why = f"HTTP {target} 关联错配"
+        if missing is not None:
+            why += f"到第 {line} 行，来源期望第 {missing} 行"
+        return f"来源 {source} · 第 {line} 行不对（{why} · {code}）"
+
+    def _external_difference(self, outcome: AuditOutcome) -> str:
+        issues = outcome.report.issues
+        if not issues:
             return "外部候选核验未通过 · 请检查候选格式与来源覆盖情况。"
-        issue = ranked[0]
-        where = []
-        if issue.source is not None:
-            where.append(f"来源 {issue.source}")
-        if issue.line is not None:
-            where.append(f"第 {issue.line} 行")
-        elif issue.record is not None:
-            where.append(f"第 {issue.record} 条")
-        location = " · ".join(where)
+
+        def priority(issue: IssueRef) -> int:
+            if issue.severity == "error":
+                return 0
+            if issue.severity == "fail":
+                return {"privacy": 1, "utility": 2}.get(issue.section, 3)
+            return 4 if issue.severity == "review" else 5
+
+        issue = min(issues, key=priority)
+        location = _issue_location(issue)
         if issue.section == "privacy" and issue.severity == "fail":
             return f"{location + ' · ' if location else ''}隐私残留拦截（{issue.code}）· 候选含有不应公开的内容。"
-        if self._query.kind in (QueryKind.DEFAULT, QueryKind.HTTP_STATUS) and issue.section == "utility" and issue.severity == "fail":
-            target = self._query.status_filter if self._query.kind is QueryKind.HTTP_STATUS else 504
-            try:
-                candidate_parsed = parse_external_candidate(candidate)
-                candidate_counts = self._http_app_line_counts(candidate_parsed.records, target)
-                expected_counts = self._source_http_app_line_counts(
-                    self._session.sources,
-                    self._config,
-                    target,
-                    self._source_scopes,
-                )
-                extra = candidate_counts - expected_counts
-                missing = expected_counts - candidate_counts
-                if extra:
-                    (source, candidate_line), _count = next(iter(extra.items()))
-                    expected_line = next(
-                        (line for (sid, line), count in missing.items() if sid == source and count > 0),
-                        None,
-                    )
-                    if expected_line is not None:
-                        return (
-                            f"来源 {source} · 第 {candidate_line} 行不对（HTTP {target} 关联错配到第 {candidate_line} 行，"
-                            f"来源期望第 {expected_line} 行 · {issue.code}）"
-                        )
-                    return f"来源 {source} · 第 {candidate_line} 行不对（HTTP {target} 关联错配 · {issue.code}）"
-            except Exception:
-                pass
         if issue.section == "utility" and issue.severity == "fail":
+            if self.query.kind is not QueryKind.MISSING_MODULE:
+                difference = self._http_difference(outcome, issue.code)
+                if difference:
+                    return difference
             return f"{location + ' · ' if location else ''}关联线索与来源期望不符（{issue.code}）。"
         if issue.section == "coverage" and issue.severity == "error":
             return f"{location + ' · ' if location else ''}候选格式错误（{issue.code}）。"
-        if self._query.kind is QueryKind.MISSING_MODULE:
+        if self._session.query.kind is QueryKind.MISSING_MODULE:
             return f"{location + ' · ' if location else ''}缺包线索核验未通过（{issue.code}）。"
         return f"{location + ' · ' if location else ''}候选需复核（{issue.code}）。"
 
-    def audit_external_candidate(self, candidate: bytes):
-        from .service import audit_candidate
-        query = self._query if self._query.kind is not QueryKind.DEFAULT else None
-        outcome = audit_candidate(
-            self._session.sources,
-            candidate,
-            profile=None,
-            question=self._session.question,
-            config=self._config,
-            source_scopes=self._source_scopes,
-            allowed_basenames=self._allowed_basenames,
-            manual_annotations=self._manual_annotations,
-            synthetic_demo=self._synthetic_demo,
-            query=query,
-        )
-        self._busy = False
-        self._difference_override = None
-        if outcome.exit_code != int(ExitCode.PASS):
-            self._difference_override = self._external_difference(candidate, outcome)
-            # A failed comparison revokes any previous export approval. The
-            # external candidate is never installed as a snapshot.
-            self._session.set_query(self._query)
-            self._last_export_result = None
-        banner = (
-            "外部候选核验通过（退出码 0）"
-            if outcome.exit_code == int(ExitCode.PASS)
-            else f"外部候选核验未通过（退出码 {outcome.exit_code}）· 仅本地显示差异"
-        )
-        self._state = self._build_state(
-            banner=banner,
-            report=outcome.report,
-            snapshot=(self._session.active_snapshot if outcome.exit_code == int(ExitCode.PASS) else None),
-        )
-        self._emit()
+    def audit_external_candidate(self, candidate: bytes) -> AuditOutcome:
+        self._reset_feedback()
+        try:
+            outcome = self._session.audit_external(candidate)
+        except ContractError as error:
+            self._refresh(f"外部候选核验失败（{error.code}）· 旧快照已作废")
+            raise
+        if outcome.approved:
+            banner = "外部候选核验通过（退出码 0）"
+        else:
+            self._difference_override = self._external_difference(outcome)
+            banner = f"外部候选核验未通过（退出码 {outcome.exit_code}）· 仅本地显示差异"
+        self._refresh(banner)
         return outcome
 
     def set_envelope_format(self, envelope_format: EnvelopeFormat) -> DesktopViewState:
-        self._envelope_format = envelope_format
         self._session.set_envelope_format(envelope_format)
         return self._invalidate_ui("输出格式已切换 · 旧快照已失效，请重新核验")
 
@@ -1094,7 +881,6 @@ class DesktopAppController:
             action=PolicyAction.REMOVE,
             category=category,
         )
-        self._manual_annotations = (*self._manual_annotations, ann)
         self._session.add_manual_annotation(ann)
         return self._invalidate_ui("已添加手动删段/额外遮盖标注 · 请重新核验")
 
@@ -1105,7 +891,6 @@ class DesktopAppController:
             and annotation.category in HIGH_RISK_CATEGORIES
         ):
             raise ContractError("high_risk_keep_forbidden")
-        self._manual_annotations = (*self._manual_annotations, annotation)
         self._session.add_manual_annotation(annotation)
         return self._invalidate_ui("已更新人工复核标注 · 请重新核验")
 
@@ -1117,95 +902,31 @@ class DesktopAppController:
         allowed_basenames: Collection[str] | None = None,
     ) -> DesktopViewState:
         """Confirm field bindings, request scopes, or allowlisted basenames."""
-        cfg = (
-            RequestJSONLConfig(request_fields=request_fields)
-            if request_fields is not None
-            else DEFAULT_REQUEST_CONFIG
-        )
         self._session.set_policy(
-            config=cfg if request_fields is not None else None,
+            config=replace(self._session.config, request_fields=tuple(request_fields)) if request_fields is not None else None,
             source_scopes=source_scopes,
             allowed_basenames=allowed_basenames,
         )
-        if request_fields is not None:
-            self._config = cfg
-        if source_scopes is not None:
-            self._source_scopes = dict(source_scopes)
-        if allowed_basenames is not None:
-            self._allowed_basenames = frozenset(allowed_basenames)
         return self._invalidate_ui("已确认字段归属/策略 · 旧快照已失效，请重新核验")
 
     def begin_prepare_task(self) -> tuple[PrepareToken, Callable[[], PrepareOutcome]]:
         """Start a prepare task returning (token, worker_fn) for thread or deterministic testing."""
         token = self._session.begin_prepare()
-        if self._query_error is not None:
-            self._busy = False
-            self._state = self._build_state(
-                banner=f"查询条件无效（{self._query_error}）· 已禁止核验与导出",
-                report=None,
-                snapshot=None,
-            )
-            self._emit()
+        self._invalidate_ui("正在后台独立核验…")
 
-            def _invalid_worker() -> PrepareOutcome:
-                issue = IssueRef(
-                    code=self._query_error or "invalid_query_mode",
-                    section="utility",
-                    severity="error",
-                )
-                report = AuditReport(
-                    mode="prepare",
-                    profile="mixed",
-                    privacy=SectionResult("privacy", SectionStatus.NA),
-                    utility=SectionResult("utility", SectionStatus.ERROR, (issue.code,), 0, 1),
-                    coverage=SectionResult("coverage", SectionStatus.ERROR, (issue.code,), 0, 1),
-                    metrics=CoverageMetrics(
-                        source_count=len(self._session.sources),
-                        parsed_records=0,
-                        effective_entities=0,
-                        comparable_links=0,
-                        uncovered_segments=0,
-                        applicable_queries=0,
-                    ),
-                    issues=(issue,),
-                    issue_count=1,
-                    synthetic_demo=False,
-                    query_summary=self._query.to_public_summary(),
-                    format=REPORT_FORMAT_V2,
-                    version=2,
-                )
-                return PrepareOutcome(
-                    report=report,
-                    snapshot=None,
-                    input_revision=token.input_revision,
-                    policy_revision=token.policy_revision,
-                )
+        def worker() -> PrepareOutcome:
+            try:
+                return PrepareSession.run_for_token(token)
+            except Exception:
+                # The UI must not print input-bearing exceptions from either worker path.
+                return PrepareSession.failed_prepare(token, "internal_error")
 
-            return token, _invalid_worker
-        self._busy = True
-        self._state = self._build_state(
-            banner="正在后台独立核验…",
-            report=None,
-            snapshot=None,
-        )
-        self._emit()
-
-        # Snapshot immutable inputs for the worker so later UI edits cannot race!
-        session = self._session
-
-        def _worker() -> PrepareOutcome:
-            return session.run_for_token(token)
-
-        return token, _worker
+        return token, worker
 
     def apply_prepare_result(self, token: PrepareToken, outcome: PrepareOutcome) -> bool:
         """Main-thread completion handler gated strictly by liveness and revision match."""
-        if self._closed:
+        if self._closed or not self._session.commit_prepare(token, outcome):
             return False
-        accepted = self._session.commit_prepare(token, outcome)
-        if not accepted:
-            return False
-        self._busy = False
         if outcome.approved and outcome.snapshot is not None:
             banner = "核验通过（退出码 0）· 已锁定不可变快照，可复制或另存"
         elif outcome.exit_code == int(ExitCode.FAIL):
@@ -1214,12 +935,7 @@ class DesktopAppController:
             banner = "输入或格式错误（退出码 2）· 请修正输入后重试"
         else:
             banner = "待人工复核（退出码 3）· 存在未覆盖段或证据不足，请按提示处理"
-        self._state = self._build_state(
-            banner=banner,
-            report=outcome.report,
-            snapshot=outcome.snapshot,
-        )
-        self._emit()
+        self._refresh(banner)
         return True
 
     def run_prepare_sync(self) -> PrepareOutcome:
@@ -1241,80 +957,37 @@ class DesktopAppController:
         t.start()
         return t
 
-    def copy_verified_snapshot_detailed(self, *, confirmed: bool = True) -> ExportResult:
-        """Copy exact UTF-8 text of the active VerifiedSnapshot without re-rendering."""
-        if not confirmed:
-            res = ExportResult(
-                ok=False,
-                action="copy",
-                code="confirmation_required",
-                message="未确认复制：未对剪贴板产生任何副作用。",
-                can_retry=False,
-            )
-            return res
-        snap = self._session.active_snapshot
-        if self._closed or self._busy or not self._session.is_snapshot_valid(snap):
-            res = ExportResult(
-                ok=False,
-                action="copy",
-                code="snapshot_unavailable",
-                message="当前无有效的已验快照（可能已过期、被阻断或已清空），禁止复制。",
-                can_retry=False,
-            )
-            self._last_export_result = res
-            self._last_failed_action = None
-            self._last_failed_dest = None
-            self._state = self._build_state(
-                banner=res.message,
-                report=self._session.last_report,
-                snapshot=self._session.active_snapshot,
-            )
-            self._emit()
-            return res
-        assert snap is not None
-        decoded = snap.to_text()
-        try:
-            self._clipboard.write_text(decoded)
-        except Exception:
-            res = ExportResult(
-                ok=False,
-                action="copy",
-                code="clipboard_write_error",
-                message="剪贴板写入失败（clipboard_write_error）：可点击重试，或改用“另存已验文件”。",
-                can_retry=True,
-            )
-            self._last_export_result = res
-            self._last_failed_action = "copy"
-            self._last_failed_dest = None
-            self._state = self._build_state(
-                banner=res.message,
-                report=self._session.last_report,
-                snapshot=snap,
-            )
-            self._emit()
-            return res
+    def _finish_export(self, result: ExportResult, dest: Path | None = None) -> ExportResult:
+        self._last_export_result = result
+        self._last_failed_dest = dest if result.can_retry else None
+        self._refresh(result.message)
+        return result
 
-        res = ExportResult(
-            ok=True,
-            action="copy",
-            code="copied",
-            message=f"已复制已验快照（{snap.byte_length} 字节）。{CLIPBOARD_HISTORY_WARNING}",
-            can_retry=False,
-            byte_length=snap.byte_length,
-        )
-        self._last_export_result = res
-        self._last_failed_action = None
-        self._last_failed_dest = None
-        self._state = self._build_state(
-            banner=res.message,
-            report=self._session.last_report,
-            snapshot=snap,
-        )
-        self._emit()
-        return res
+    def _export_snapshot(self) -> VerifiedSnapshot | None:
+        snapshot = self.active_snapshot
+        if self._closed or snapshot is not self._displayed_snapshot or not self._session.is_snapshot_valid(snapshot):
+            return None
+        return snapshot
+
+    def copy_verified_snapshot_detailed(self, *, confirmed: bool = True) -> ExportResult:
+        if not confirmed:
+            return ExportResult(False, "copy", "confirmation_required", "未确认复制，剪贴板未更改。", False)
+        snapshot = self._export_snapshot()
+        if snapshot is None:
+            return self._finish_export(ExportResult(False, "copy", "snapshot_unavailable", "当前无有效的已验快照，禁止复制。", False))
+        try:
+            self._clipboard.write_text(snapshot.to_text())
+        except Exception:
+            # Clipboard adapters have no common exception type. Their messages can include raw text.
+            return self._finish_export(ExportResult(
+                False, "copy", "clipboard_write_error", "剪贴板写入失败（clipboard_write_error），可重试或另存文件。", True,
+            ))
+        return self._finish_export(ExportResult(
+            True, "copy", "copied", f"已复制已验快照（{snapshot.byte_length} 字节）。{CLIPBOARD_HISTORY_WARNING}",
+            False, snapshot.byte_length,
+        ))
 
     def copy_verified_snapshot(self, *, confirmed: bool = True) -> bool:
-        """Copy ONLY the currently valid VerifiedSnapshot without re-rendering."""
         return self.copy_verified_snapshot_detailed(confirmed=confirmed).ok
 
     def save_verified_snapshot(
@@ -1324,94 +997,23 @@ class DesktopAppController:
         confirmed: bool = True,
         opener=None,
     ) -> ExportResult:
-        """Exclusively save exact bytes of the active VerifiedSnapshot without re-rendering."""
         if not confirmed:
-            return ExportResult(
-                ok=False,
-                action="save",
-                code="confirmation_required",
-                message="未确认另存：未对文件系统产生任何副作用。",
-                can_retry=False,
-            )
-        snap = self._session.active_snapshot
-        if self._closed or self._busy or not self._session.is_snapshot_valid(snap):
-            res = ExportResult(
-                ok=False,
-                action="save",
-                code="snapshot_unavailable",
-                message="当前无有效的已验快照（可能已过期、被阻断或已清空），禁止另存。",
-                can_retry=False,
-            )
-            self._last_export_result = res
-            self._last_failed_action = None
-            self._last_failed_dest = None
-            self._state = self._build_state(
-                banner=res.message,
-                report=self._session.last_report,
-                snapshot=self._session.active_snapshot,
-            )
-            self._emit()
-            return res
-        assert snap is not None
+            return ExportResult(False, "save", "confirmation_required", "未确认另存，文件系统未更改。", False)
+        snapshot = self._export_snapshot()
+        if snapshot is None:
+            return self._finish_export(ExportResult(False, "save", "snapshot_unavailable", "当前无有效的已验快照，禁止另存。", False))
+        target = Path(dest_path)
         try:
-            target = Path(dest_path)
-            ensure_output_not_input(target, self._source_file_paths)
-            write_exclusive_bytes(target, snap.payload_bytes, opener=opener)
+            ensure_output_not_input(target, (entry.path for entry in self._source_entries()))
+            write_exclusive_bytes(target, snapshot.payload_bytes, opener=opener)
         except ContractError as exc:
-            res = ExportResult(
-                ok=False,
-                action="save",
-                code=exc.code,
-                message=f"另存失败（{exc.code}）：原文件未被覆盖，请更换新路径后重试。",
-                can_retry=True,
-            )
-            self._last_export_result = res
-            self._last_failed_action = "save"
-            self._last_failed_dest = Path(dest_path)
-            self._state = self._build_state(
-                banner=res.message,
-                report=self._session.last_report,
-                snapshot=snap,
-            )
-            self._emit()
-            return res
-        except Exception:
-            res = ExportResult(
-                ok=False,
-                action="save",
-                code="output_write_error",
-                message="另存失败（output_write_error）：可更换路径或检查权限后重试。",
-                can_retry=True,
-            )
-            self._last_export_result = res
-            self._last_failed_action = "save"
-            self._last_failed_dest = Path(dest_path)
-            self._state = self._build_state(
-                banner=res.message,
-                report=self._session.last_report,
-                snapshot=snap,
-            )
-            self._emit()
-            return res
-
-        res = ExportResult(
-            ok=True,
-            action="save",
-            code="saved",
-            message=f"已独占另存已验快照（{snap.byte_length} 字节，按原字节写入）。",
-            can_retry=False,
-            byte_length=snap.byte_length,
-        )
-        self._last_export_result = res
-        self._last_failed_action = None
-        self._last_failed_dest = None
-        self._state = self._build_state(
-            banner=res.message,
-            report=self._session.last_report,
-            snapshot=snap,
-        )
-        self._emit()
-        return res
+            return self._finish_export(ExportResult(
+                False, "save", exc.code, f"另存失败（{exc.code}），原文件未被覆盖，请更换新路径后重试。", True,
+            ), target)
+        return self._finish_export(ExportResult(
+            True, "save", "saved", f"已独占另存已验快照（{snapshot.byte_length} 字节，按原字节写入）。",
+            False, snapshot.byte_length,
+        ))
 
     def retry_last_export(
         self,
@@ -1419,82 +1021,354 @@ class DesktopAppController:
         dest_path: Path | str | None = None,
         opener=None,
     ) -> ExportResult:
-        """Retry the last failed copy or save ONLY if the same VerifiedSnapshot is still valid."""
-        action = self._last_failed_action
-        if action == "copy":
-            return self.copy_verified_snapshot_detailed(confirmed=True)
-        if action == "save":
-            chosen = dest_path if dest_path is not None else self._last_failed_dest
-            if chosen is None:
-                return ExportResult(
-                    ok=False,
-                    action="save",
-                    code="no_retry_target",
-                    message="无待重试的保存目标。",
-                    can_retry=False,
-                )
-            return self.save_verified_snapshot(chosen, confirmed=True, opener=opener)
-        return ExportResult(
-            ok=False,
-            action="copy",
-            code="no_retry_pending",
-            message="当前没有可重试的失败操作。",
-            can_retry=False,
-        )
+        last = self._last_export_result
+        if last is None or not last.can_retry or self._displayed_snapshot is not self.active_snapshot:
+            return ExportResult(False, "copy", "no_retry_pending", "当前没有可重试的失败操作。", False)
+        if last.action == "copy":
+            return self.copy_verified_snapshot_detailed()
+        chosen = dest_path if dest_path is not None else self._last_failed_dest
+        if chosen is None:
+            return ExportResult(False, "save", "no_retry_target", "无待重试的保存目标。", False)
+        return self.save_verified_snapshot(chosen, opener=opener)
 
     def clear(self) -> DesktopViewState:
-        """Clear all loaded sources, manual annotations, preview, export history, and snapshot."""
-        self._entries.clear()
-        self._source_file_paths.clear()
-        self._active_source_index = 0
-        self._default_input_kind = InputKind.UNKNOWN
-        self._query = LocalDiagnosticQuery()
-        self._query_error = None
-        self._status_input_text = "504"
-        self._modules_input_text = ""
-        self._allowed_basenames = frozenset()
-        self._config = DEFAULT_REQUEST_CONFIG
-        self._source_scopes = {}
-        self._manual_annotations = ()
-        self._synthetic_demo = False
-        self._raw_view_visible = False
-        self._busy = False
-        self._last_export_result = None
-        self._difference_override = None
-        self._last_failed_action = None
-        self._last_failed_dest = None
         self._session.clear()
-        self._state = self._build_state(
-            banner="已清空全部内容、历史与已验快照（未读取剪贴板）",
-            report=None,
-            snapshot=None,
-        )
-        self._emit()
         return self._state
 
     def close(self) -> None:
-        """Mark window closed and permanently drop any future late worker updates."""
         self._closed = True
-        self._busy = False
-        self._last_export_result = None
-        self._difference_override = None
-        self._last_failed_action = None
-        self._last_failed_dest = None
         self._session.clear()
-        self._entries.clear()
-        self._source_file_paths.clear()
-        self._state = self._build_state(banner="窗口已关闭", report=None, snapshot=None)
+        self._refresh("窗口已关闭")
 
 
 class _TkDispatcher:
-    def __init__(self, root: object) -> None:
+    """Worker threads only enqueue callbacks. All Tk calls stay on the UI thread."""
+
+    def __init__(self, root: tk.Tk) -> None:
         self._root = root
+        self._callbacks: SimpleQueue[Callable[[], None]] = SimpleQueue()
+        self._timer = root.after(25, self._drain)
+        root.bind("<Destroy>", self._stop, add="+")
 
     def dispatch(self, callback: Callable[[], None]) -> None:
+        self._callbacks.put(callback)
+
+    def _drain(self) -> None:
+        self._timer = self._root.after(25, self._drain)
+        while True:
+            try:
+                callback = self._callbacks.get_nowait()
+            except Empty:
+                return
+            callback()
+
+    def _stop(self, event: tk.Event) -> None:
+        if event.widget is self._root:
+            self._root.after_cancel(self._timer)
+
+
+class _TkView:
+    def __init__(self, root: tk.Tk, save_picker: Callable[[], Path | str | None] | None) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.root = root
+        self._save_picker = save_picker
+        self._updating = False
+        self.controller: DesktopAppController
+        self.banner_var = tk.StringVar(value="")
+        self.privacy_var = tk.StringVar(value="")
+        self.utility_var = tk.StringVar(value="")
+        self.coverage_var = tk.StringVar(value="")
+        self.clipboard_notice_var = tk.StringVar(value=CLIPBOARD_HISTORY_WARNING)
+        self.question_var = tk.StringVar(value="")
+        self.kind_var = tk.StringVar(value=InputKind.UNKNOWN.value)
+
+        self._toolbar()
+        ttk.Label(root, textvariable=self.banner_var, padding=(10, 4)).pack(fill="x")
+        self._editors()
+        bottom = ttk.Frame(root, padding=8)
+        bottom.pack(fill="x")
+        self.review_list = tk.Listbox(bottom, height=4, exportselection=False)
+        self.review_list.pack(fill="x", pady=(0, 4))
+        ttk.Label(bottom, textvariable=self.privacy_var).pack(anchor="w")
+        ttk.Label(bottom, textvariable=self.utility_var).pack(anchor="w")
+        ttk.Label(bottom, textvariable=self.coverage_var).pack(anchor="w")
+        ttk.Label(bottom, textvariable=self.clipboard_notice_var).pack(anchor="w")
+
+    def _toolbar(self) -> None:
+        from tkinter import ttk
+
+        top_bar = ttk.Frame(self.root, padding=8)
+        top_bar.pack(fill="x")
+        row_one = ttk.Frame(top_bar)
+        row_one.pack(fill="x")
+        row_two = ttk.Frame(top_bar)
+        row_two.pack(fill="x", pady=(4, 0))
+        row_three = ttk.Frame(top_bar)
+        row_three.pack(fill="x", pady=(4, 0))
+        ttk.Label(row_one, text="输入类型").pack(side="left", padx=(4, 0))
+        self.kind_combo = ttk.Combobox(
+            row_one, textvariable=self.kind_var, values=tuple(kind.value for kind in InputKind),
+            state="readonly", width=18,
+        )
+        self.kind_combo.pack(side="left", padx=4)
+
+        def button(row: object, label: str, command: Callable[[], object]) -> ttk.Button:
+            widget = ttk.Button(row, text=label, command=command)
+            widget.pack(side="left", padx=4)
+            return widget
+
+        button(row_one, "选择文件", self._pick_files)
+        button(row_one, "新增粘贴来源", self._paste)
+        button(row_one, "移除当前来源", self._remove)
+        button(row_two, "手动删除选中段", self._apply_issue)
+        button(row_two, "附加遮盖选中段", self._mask)
+        self.save_btn = button(row_two, "另存已验文件", self._save_verified)
+        self.retry_btn = button(row_two, "重试上次导出", lambda: self.controller.retry_last_export())
+        button(row_two, "加载 504 合成示例", lambda: self.controller.load_demo())
+        button(row_two, "重新核验", lambda: self.controller.run_prepare_async())
+        button(row_three, "按需查看/隐藏原文", lambda: self.controller.set_raw_view_visible(not self.controller.state.raw_view_visible))
+        self.copy_btn = button(row_three, "复制已验快照", lambda: self.controller.copy_verified_snapshot())
+        button(row_three, "清空", lambda: self.controller.clear())
+
+    def _editors(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        panes = ttk.PanedWindow(self.root, orient="horizontal")
+        panes.pack(fill="both", expand=True, padx=8, pady=4)
+
+        left_frame = ttk.Frame(panes, padding=4)
+        self.source_list = tk.Listbox(left_frame, height=4, exportselection=False)
+        self.source_list.pack(fill="x", pady=(0, 4))
+        self.source_text = tk.Text(left_frame, wrap="none", height=18)
+        self.source_text.pack(fill="both", expand=True)
+        panes.add(left_frame, weight=1)
+
+        right_frame = ttk.Frame(panes, padding=4)
+        question_entry = ttk.Entry(right_frame, textvariable=self.question_var)
+        question_entry.pack(fill="x", pady=(0, 4))
+        self.query_mode_var = tk.StringVar(value="default")
+        self.status_var = tk.StringVar(value="504")
+        self.modules_var = tk.StringVar(value="")
+        ttk.Label(right_frame, text="我要排查什么").pack(anchor="w")
+        self.query_summary_var = tk.StringVar(value="当前条件：默认 504 最小化")
+        ttk.Label(right_frame, textvariable=self.query_summary_var, wraplength=460, justify="left").pack(anchor="w")
+        query_frame = ttk.LabelFrame(right_frame, text="本地查询条件", padding=4)
+        query_frame.pack(fill="x", pady=(0, 4))
+        self.query_combo = ttk.Combobox(
+            query_frame,
+            textvariable=self.query_mode_var,
+            values=("默认（504 最小化）", "HTTP 状态排查", "Python 缺包排查"),
+            state="readonly",
+            width=18,
+        )
+        self.query_combo.pack(side="left")
+        ttk.Label(query_frame, text="状态码").pack(side="left", padx=(6, 1))
+        status_entry = ttk.Entry(query_frame, textvariable=self.status_var, width=6)
+        status_entry.pack(side="left", padx=3)
+        ttk.Label(query_frame, text="允许模块").pack(side="left", padx=(6, 1))
+        modules_entry = ttk.Entry(query_frame, textvariable=self.modules_var, width=24)
+        modules_entry.pack(side="left", padx=3)
+        self.clue_var = tk.StringVar(value="")
+        self.difference_var = tk.StringVar(value="")
+        self.guidance_var = tk.StringVar(value="")
+        ttk.Label(right_frame, textvariable=self.clue_var, wraplength=460, justify="left").pack(fill="x")
+        ttk.Label(right_frame, textvariable=self.difference_var, wraplength=460, justify="left").pack(fill="x")
+        ttk.Label(right_frame, textvariable=self.guidance_var, wraplength=460, justify="left").pack(fill="x")
+        self.preview_text = tk.Text(right_frame, wrap="none", height=18, state="disabled")
+        self.preview_text.pack(fill="both", expand=True)
+        panes.add(right_frame, weight=1)
+
+    def bind(self, controller: DesktopAppController) -> None:
+        self.controller = controller
+        for variable, update in (
+            (self.question_var, controller.edit_question),
+            (self.status_var, controller.set_http_status),
+            (self.modules_var, controller.set_allowed_modules),
+        ):
+            variable.trace_add("write", lambda *_, var=variable, apply=update: self._write(var, apply))
+        self.kind_combo.bind("<<ComboboxSelected>>", lambda _: controller.set_input_kind(self.kind_var.get()))
+        self.query_combo.bind("<<ComboboxSelected>>", lambda _: controller.set_query_mode(self.query_mode_var.get()))
+        self.source_text.bind("<<Modified>>", self._source_modified)
+        self.source_list.bind("<<ListboxSelect>>", self._source_selected)
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _write(self, var: tk.StringVar, apply: Callable[[str], object]) -> None:
+        if not self._updating:
+            apply(var.get())
+
+    def _pick_files(self) -> None:
+        selected = InputKind(self.kind_var.get())
+        self.controller.select_explicit_files(declared_kinds=None if selected is InputKind.UNKNOWN else [selected])
+
+    def _paste(self) -> None:
+        state = self.controller.state
+        if state.source_labels and not state.raw_view_visible:
+            return
+        text = self.source_text.get("1.0", "end-1c")
+        self._add_text(text)
+
+    def _add_text(self, text: str) -> None:
+        kind = InputKind(self.kind_var.get())
+        if kind is InputKind.UNKNOWN:
+            kind = _guess_kind_for_path(Path("input.txt"), text)
+        self.controller.add_pasted_source(text, declared_kind=kind)
+
+    def _remove(self) -> None:
+        if self.controller.state.source_labels:
+            self.controller.remove_source(self.controller.state.active_source_index)
+
+    def _source_modified(self, event: tk.Event) -> None:
+        if self._updating or not self.source_text.edit_modified():
+            return
+        self.source_text.edit_modified(False)
+        if str(self.source_text.cget("state")) != "normal":
+            return
+        text = self.source_text.get("1.0", "end-1c")
+        state = self.controller.state
+        if state.source_labels:
+            self.controller.edit_source(state.active_source_index, text)
+        else:
+            self.controller.set_raw_view_visible(True)
+            self._add_text(text)
+
+    def _source_selected(self, event: tk.Event) -> None:
+        selected = self.source_list.curselection()
+        if selected and not self._updating:
+            self.controller.select_source(int(selected[0]))
+
+    def _apply_issue(self, *, mask: bool = False) -> bool:
+        selected = self.review_list.curselection()
+        if not selected:
+            return False
+        issue = self.controller.state.actionable_issues[selected[0]]
+        if not mask and not issue.can_manual_remove:
+            return False
+        if None in (issue.source, issue.record, issue.line, issue.span_start, issue.span_end):
+            return False
+        self.controller.add_manual_removal(
+            source=issue.source, record=issue.record, line=issue.line,
+            start=issue.span_start, end=issue.span_end,
+        )
+        return True
+
+    def _mask(self) -> None:
+        if self._apply_issue(mask=True):
+            return
+        if str(self.source_text.cget("state")) != "normal":
+            return
+        ranges = self.source_text.tag_ranges("sel")
+        if len(ranges) != 2:
+            return
+        start_index, end_index = str(ranges[0]), str(ranges[1])
+        start_line, start_col = (int(part) for part in start_index.split("."))
+        end_line, end_col = (int(part) for part in end_index.split("."))
+        if start_line != end_line or end_col <= start_col:
+            return
+        raw_lines = self.controller.state.active_raw_text.splitlines(keepends=True)
+        line_index = start_line - 1
+        if line_index < 0 or line_index >= len(raw_lines):
+            return
+        line_content = raw_lines[line_index].rstrip("\r\n")
+        if end_col > len(line_content):
+            return
+        line_offset = sum(len(line) for line in raw_lines[:line_index])
+        self.controller.add_manual_removal(
+            source=self.controller.state.active_source_index + 1,
+            record=start_line,
+            line=start_line,
+            start=line_offset + start_col,
+            end=line_offset + end_col,
+        )
+
+    def _save_verified(self) -> None:
+        from tkinter import filedialog
+
+        if not self.controller.state.can_save:
+            return
+        chosen = self._save_picker() if self._save_picker is not None else filedialog.asksaveasfilename(
+            parent=self.root,
+            title="另存已验文件",
+            defaultextension=".md",
+            filetypes=(("TraceVeil share", "*.md"), ("JSON Lines", "*.jsonl")),
+        )
+        if chosen:
+            self.controller.save_verified_snapshot(chosen, confirmed=True)
+
+    def _close(self) -> None:
+        self.controller.close()
+        self.root.destroy()
+
+    def render(self, state: DesktopViewState) -> None:
+        self._updating = True
         try:
-            self._root.after(0, callback)  # type: ignore[attr-defined]
-        except Exception:
-            pass
+            self._render(state)
+        finally:
+            self._updating = False
+
+    def _render(self, state: DesktopViewState) -> None:
+        self.banner_var.set(state.status_banner)
+        self.privacy_var.set(f"隐私 [{state.privacy_status}]: {state.privacy_summary}")
+        self.utility_var.set(f"线索 [{state.utility_status}]: {state.utility_summary}")
+        self.coverage_var.set(f"覆盖 [{state.coverage_status}]: {state.coverage_summary}")
+        self.clipboard_notice_var.set(state.clipboard_history_notice)
+        self.query_mode_var.set({
+            "default": "默认（504 最小化）",
+            "http_status": "HTTP 状态排查",
+            "missing_module": "Python 缺包排查",
+        }.get(state.query_mode, state.query_mode))
+        self.query_summary_var.set(f"当前条件：{state.query_summary}")
+        if self.status_var.get() != state.status_input_text:
+            self.status_var.set(state.status_input_text)
+        if self.modules_var.get() != state.modules_input_text:
+            self.modules_var.set(state.modules_input_text)
+        self.clue_var.set("保留线索\n" + ("\n".join(state.retained_clues) or "无"))
+        self.difference_var.set("首次差异\n" + state.first_difference)
+        self.guidance_var.set("下一步\n" + state.next_step_guidance)
+        if self.question_var.get() != state.question_text:
+            self.question_var.set(state.question_text)
+        if self.source_text.get("1.0", "end-1c") != state.active_raw_text:
+            self.source_text.configure(state="normal")
+            self.source_text.delete("1.0", "end")
+            self.source_text.insert("1.0", state.active_raw_text)
+        self.source_text.edit_modified(False)
+        self.source_text.configure(
+            state=("normal" if not state.source_labels or state.raw_view_visible else "disabled")
+        )
+        self.source_list.delete(0, "end")
+        for label in state.source_labels:
+            self.source_list.insert("end", label)
+        if state.source_labels:
+            self.source_list.selection_clear(0, "end")
+            self.source_list.selection_set(state.active_source_index)
+            self.source_list.activate(state.active_source_index)
+        if state.source_kinds:
+            self.kind_var.set(state.source_kinds[state.active_source_index].value)
+        else:
+            self.kind_var.set(state.input_kind.value)
+        selection = self.review_list.curselection()
+        self.review_list.delete(0, "end")
+        for issue in state.actionable_issues:
+            self.review_list.insert("end", f"{issue.code} · {issue.guidance}")
+        if state.actionable_issues:
+            index = min(selection[0] if selection else 0, len(state.actionable_issues) - 1)
+            self.review_list.selection_set(index)
+            self.review_list.activate(index)
+        if self.preview_text.get("1.0", "end-1c") != state.preview_text:
+            self.preview_text.configure(state="normal")
+            self.preview_text.delete("1.0", "end")
+            self.preview_text.insert("1.0", state.preview_text)
+        self.preview_text.configure(state="disabled")
+        self.copy_btn.configure(state="normal" if state.can_copy else "disabled")
+        self.save_btn.configure(state="normal" if state.can_save else "disabled")
+        retry_enabled = bool(
+            state.can_save
+            and state.last_export_result is not None
+            and state.last_export_result.can_retry
+        )
+        self.retry_btn.configure(state="normal" if retry_enabled else "disabled")
 
 
 def create_tk_desktop_app(
@@ -1506,7 +1380,6 @@ def create_tk_desktop_app(
 ) -> tuple[object, DesktopAppController]:
     """Create thin Tk desktop window wired to DesktopAppController (lazy tkinter import)."""
     import tkinter as tk
-    from tkinter import ttk
     from tkinter import filedialog
 
     from .desktop_proto import TkClipboardAdapter
@@ -1526,409 +1399,13 @@ def create_tk_desktop_app(
             chosen = filedialog.askopenfilenames(parent=root, title="选择 TraceVeil 来源文件")
             return tuple(Path(item) for item in chosen)
 
-    active_file_picker = file_picker if file_picker is not None else _TkFilePicker()
-    banner_var = tk.StringVar(value="")
-    privacy_var = tk.StringVar(value="")
-    utility_var = tk.StringVar(value="")
-    coverage_var = tk.StringVar(value="")
-    clipboard_notice_var = tk.StringVar(value=CLIPBOARD_HISTORY_WARNING)
-    question_var = tk.StringVar(value="")
-    kind_var = tk.StringVar(value=InputKind.UNKNOWN.value)
-    updating_ui = False
-
-    controller_ref: list[DesktopAppController] = []
-
-    def _selected_kind() -> InputKind:
-        return InputKind(kind_var.get())
-
-    def _selected_file_kinds() -> list[InputKind] | None:
-        selected = _selected_kind()
-        return None if selected is InputKind.UNKNOWN else [selected]
-
-    def _selected_text_kind(text: str) -> InputKind:
-        selected = _selected_kind()
-        return _guess_kind_for_path(Path("input.txt"), text) if selected is InputKind.UNKNOWN else selected
-
-    top_bar = ttk.Frame(root, padding=8)
-    top_bar.pack(fill="x")
-    ttk.Label(top_bar, text="输入类型").pack(side="left", padx=(4, 0))
-    kind_combo = ttk.Combobox(
-        top_bar,
-        textvariable=kind_var,
-        values=(InputKind.UNKNOWN.value, InputKind.TERMINAL_TEXT.value, InputKind.REQUEST_JSONL.value, InputKind.PYTHON_TRACEBACK.value),
-        state="readonly",
-        width=18,
-    )
-    kind_combo.pack(side="left", padx=4)
-    ttk.Button(
-        top_bar,
-        text="选择文件",
-        command=lambda: controller_ref[0].select_explicit_files(
-            declared_kinds=_selected_file_kinds()
-        ),
-    ).pack(side="left", padx=4)
-    ttk.Button(
-        top_bar,
-        text="新增粘贴来源",
-        command=lambda: (
-            controller_ref[0].add_pasted_source(
-                source_text.get("1.0", "end-1c"),
-                declared_kind=_selected_text_kind(source_text.get("1.0", "end-1c")),
-            )
-            if controller_ref
-            and (not controller_ref[0].state.source_labels or controller_ref[0].state.raw_view_visible)
-            else None
-        ),
-    ).pack(side="left", padx=4)
-    ttk.Button(
-        top_bar,
-        text="移除当前来源",
-        command=lambda: controller_ref[0].remove_source(controller_ref[0].state.active_source_index)
-        if controller_ref[0].state.source_labels
-        else None,
-    ).pack(side="left", padx=4)
-    ttk.Button(top_bar, text="手动删除选中段", command=lambda: _apply_selected_review_issue()).pack(side="left", padx=4)
-    ttk.Button(top_bar, text="附加遮盖选中段", command=lambda: _apply_selected_mask()).pack(side="left", padx=4)
-    save_btn = ttk.Button(top_bar, text="另存已验文件", command=lambda: _save_verified(), state="disabled")
-    save_btn.pack(side="left", padx=4)
-    retry_btn = ttk.Button(top_bar, text="重试上次导出", command=lambda: _retry_export(), state="disabled")
-    retry_btn.pack(side="left", padx=4)
-    ttk.Button(top_bar, text="加载 504 合成示例", command=lambda: controller_ref[0].load_demo()).pack(side="left", padx=4)
-    ttk.Button(top_bar, text="重新核验", command=lambda: controller_ref[0].run_prepare_async()).pack(side="left", padx=4)
-    ttk.Button(
-        top_bar,
-        text="按需查看/隐藏原文",
-        command=lambda: controller_ref[0].set_raw_view_visible(not controller_ref[0].state.raw_view_visible),
-    ).pack(side="left", padx=4)
-    copy_btn = ttk.Button(
-        top_bar,
-        text="复制已验快照",
-        command=lambda: controller_ref[0].copy_verified_snapshot(),
-        state="disabled",
-    )
-    copy_btn.pack(side="left", padx=4)
-    ttk.Button(top_bar, text="清空", command=lambda: controller_ref[0].clear()).pack(side="left", padx=4)
-
-    ttk.Label(root, textvariable=banner_var, padding=(10, 4)).pack(fill="x")
-
-    panes = ttk.PanedWindow(root, orient="horizontal")
-    panes.pack(fill="both", expand=True, padx=8, pady=4)
-
-    left_frame = ttk.Frame(panes, padding=4)
-    source_list = tk.Listbox(left_frame, height=4, exportselection=False)
-    source_list.pack(fill="x", pady=(0, 4))
-    source_text = tk.Text(left_frame, wrap="none", height=18)
-    source_text.pack(fill="both", expand=True)
-    panes.add(left_frame, weight=1)
-
-    right_frame = ttk.Frame(panes, padding=4)
-    question_entry = ttk.Entry(right_frame, textvariable=question_var)
-    question_entry.pack(fill="x", pady=(0, 4))
-    query_mode_var = tk.StringVar(value="default")
-    status_var = tk.StringVar(value="504")
-    modules_var = tk.StringVar(value="")
-    ttk.Label(right_frame, text="我要排查什么").pack(anchor="w")
-    query_summary_var = tk.StringVar(value="当前条件：默认 504 最小化")
-    ttk.Label(right_frame, textvariable=query_summary_var, wraplength=460, justify="left").pack(anchor="w")
-    query_frame = ttk.LabelFrame(right_frame, text="本地查询条件", padding=4)
-    query_frame.pack(fill="x", pady=(0, 4))
-    query_combo = ttk.Combobox(
-        query_frame,
-        textvariable=query_mode_var,
-        values=("默认（504 最小化）", "HTTP 状态排查", "Python 缺包排查"),
-        state="readonly",
-        width=18,
-    )
-    query_combo.pack(side="left")
-    ttk.Label(query_frame, text="状态码").pack(side="left", padx=(6, 1))
-    status_entry = ttk.Entry(query_frame, textvariable=status_var, width=6)
-    status_entry.pack(side="left", padx=3)
-    ttk.Label(query_frame, text="允许模块").pack(side="left", padx=(6, 1))
-    modules_entry = ttk.Entry(query_frame, textvariable=modules_var, width=24)
-    modules_entry.pack(side="left", padx=3)
-    clue_var = tk.StringVar(value="")
-    difference_var = tk.StringVar(value="")
-    guidance_var = tk.StringVar(value="")
-    ttk.Label(right_frame, textvariable=clue_var, wraplength=460, justify="left").pack(fill="x")
-    ttk.Label(right_frame, textvariable=difference_var, wraplength=460, justify="left").pack(fill="x")
-    ttk.Label(right_frame, textvariable=guidance_var, wraplength=460, justify="left").pack(fill="x")
-    preview_text = tk.Text(right_frame, wrap="none", height=18, state="disabled")
-    preview_text.pack(fill="both", expand=True)
-    panes.add(right_frame, weight=1)
-
-    bottom = ttk.Frame(root, padding=8)
-    bottom.pack(fill="x")
-    review_list = tk.Listbox(bottom, height=4, exportselection=False)
-    review_list.pack(fill="x", pady=(0, 4))
-    ttk.Label(bottom, textvariable=privacy_var).pack(anchor="w")
-    ttk.Label(bottom, textvariable=utility_var).pack(anchor="w")
-    ttk.Label(bottom, textvariable=coverage_var).pack(anchor="w")
-    ttk.Label(bottom, textvariable=clipboard_notice_var).pack(anchor="w")
-
-    selected_issue_index = 0
-
-    def _on_question_change(*_args: object) -> None:
-        if updating_ui or not controller_ref:
-            return
-        controller_ref[0].edit_question(question_var.get())
-
-    def _on_source_modified(_event: object | None = None) -> None:
-        modified = bool(source_text.edit_modified())
-        source_text.edit_modified(False)
-        if updating_ui or not modified or not controller_ref:
-            return
-        if str(source_text.cget("state")) != "normal":
-            return
-
-        raw_text = source_text.get("1.0", "end-1c")
-        controller = controller_ref[0]
-        state = controller.state
-        if not state.source_labels:
-            # The first real edit creates a paste source and keeps it visible
-            # for continued editing instead of replacing it with the hidden
-            # source placeholder.
-            controller.set_raw_view_visible(True)
-            controller.add_pasted_source(raw_text, declared_kind=_selected_text_kind(raw_text))
-        else:
-            controller.edit_source(state.active_source_index, raw_text)
-
-    def _on_kind_change(_event: object | None = None) -> None:
-        if updating_ui or not controller_ref:
-            return
-        controller_ref[0].set_input_kind(InputKind(kind_var.get()))
-
-    def _on_query_change(_event: object | None = None) -> None:
-        if updating_ui or not controller_ref:
-            return
-        mode = query_mode_var.get()
-        try:
-            if mode in ("default", "默认（504 最小化）", "默认 504 最小化"):
-                controller_ref[0].set_query_mode(mode)
-            elif mode in ("http_status", "HTTP 状态排查"):
-                controller_ref[0].set_http_status(status_var.get())
-            else:
-                controller_ref[0].set_allowed_modules(modules_var.get())
-        except (ValueError, ContractError):
-            controller_ref[0].invalidate_query_input("本地查询条件无效，旧快照已作废")
-
-    def _on_status_write(*_args: object) -> None:
-        if updating_ui or not controller_ref:
-            return
-        controller_ref[0].set_http_status(status_var.get())
-
-    def _on_modules_write(*_args: object) -> None:
-        if updating_ui or not controller_ref:
-            return
-        controller_ref[0].set_allowed_modules(modules_var.get())
-
-    def _on_source_select(_event: object | None = None) -> None:
-        if updating_ui or not controller_ref:
-            return
-        selected = source_list.curselection()
-        if selected:
-            controller_ref[0].select_source(int(selected[0]))
-
-    def _on_review_select(_event: object | None = None) -> None:
-        nonlocal selected_issue_index
-        selected = review_list.curselection()
-        if selected:
-            selected_issue_index = int(selected[0])
-
-    def _selected_issue() -> ActionableIssue | None:
-        if not controller_ref:
-            return None
-        issues = controller_ref[0].state.actionable_issues
-        if selected_issue_index < 0 or selected_issue_index >= len(issues):
-            return None
-        return issues[selected_issue_index]
-
-    def _apply_selected_review_issue() -> None:
-        issue = _selected_issue()
-        if issue is None or not issue.can_manual_remove:
-            return
-        if (
-            issue.source is None
-            or issue.record is None
-            or issue.line is None
-            or issue.span_start is None
-            or issue.span_end is None
-        ):
-            return
-        controller_ref[0].add_manual_removal(
-            source=issue.source,
-            record=issue.record,
-            line=issue.line,
-            start=issue.span_start,
-            end=issue.span_end,
-        )
-
-    def _apply_selected_mask() -> None:
-        if not controller_ref:
-            return
-        issue = _selected_issue()
-        if (
-            issue is not None
-            and issue.source is not None
-            and issue.record is not None
-            and issue.line is not None
-            and issue.span_start is not None
-            and issue.span_end is not None
-        ):
-            controller_ref[0].add_manual_removal(
-                source=issue.source,
-                record=issue.record,
-                line=issue.line,
-                start=issue.span_start,
-                end=issue.span_end,
-            )
-            return
-        if str(source_text.cget("state")) != "normal":
-            return
-        ranges = source_text.tag_ranges("sel")
-        if len(ranges) != 2:
-            return
-        start_index, end_index = str(ranges[0]), str(ranges[1])
-        start_line, start_col = (int(part) for part in start_index.split("."))
-        end_line, end_col = (int(part) for part in end_index.split("."))
-        if start_line != end_line or end_col <= start_col:
-            return
-        raw_lines = controller_ref[0].state.active_raw_text.splitlines(keepends=True)
-        line_index = start_line - 1
-        if line_index < 0 or line_index >= len(raw_lines):
-            return
-        line_content = raw_lines[line_index].rstrip("\r\n")
-        if end_col > len(line_content):
-            return
-        line_offset = sum(len(line) for line in raw_lines[:line_index])
-        controller_ref[0].add_manual_removal(
-            source=controller_ref[0].state.active_source_index + 1,
-            record=start_line,
-            line=start_line,
-            start=line_offset + start_col,
-            end=line_offset + end_col,
-        )
-
-    def _save_verified() -> None:
-        if not controller_ref:
-            return
-        if not controller_ref[0].state.can_save:
-            return
-        chosen = save_picker() if save_picker is not None else filedialog.asksaveasfilename(
-            parent=root,
-            title="另存已验文件",
-            defaultextension=".md",
-            filetypes=(("TraceVeil share", "*.md"), ("JSON Lines", "*.jsonl")),
-        )
-        if chosen:
-            controller_ref[0].save_verified_snapshot(chosen, confirmed=True)
-
-    def _retry_export() -> None:
-        if controller_ref and controller_ref[0].state.can_save and controller_ref[0].state.last_export_result is not None and controller_ref[0].state.last_export_result.can_retry:
-            controller_ref[0].retry_last_export()
-
-    question_var.trace_add("write", _on_question_change)
-    source_text.bind("<<Modified>>", _on_source_modified)
-    kind_combo.bind("<<ComboboxSelected>>", _on_kind_change)
-    query_combo.bind("<<ComboboxSelected>>", _on_query_change)
-    status_entry.bind("<FocusOut>", _on_query_change)
-    modules_entry.bind("<FocusOut>", _on_query_change)
-    status_entry.bind("<Return>", _on_query_change)
-    modules_entry.bind("<Return>", _on_query_change)
-    status_var.trace_add("write", _on_status_write)
-    modules_var.trace_add("write", _on_modules_write)
-    source_list.bind("<<ListboxSelect>>", _on_source_select)
-    review_list.bind("<<ListboxSelect>>", _on_review_select)
-
-    class _View:
-        def render(self, state: DesktopViewState) -> None:
-            nonlocal updating_ui
-            if state.closed:
-                return
-            updating_ui = True
-            try:
-                banner_var.set(state.status_banner)
-                privacy_var.set(f"隐私 [{state.privacy_status}]: {state.privacy_summary}")
-                utility_var.set(f"线索 [{state.utility_status}]: {state.utility_summary}")
-                coverage_var.set(f"覆盖 [{state.coverage_status}]: {state.coverage_summary}")
-                clipboard_notice_var.set(state.clipboard_history_notice)
-                query_mode_var.set({
-                    "default": "默认（504 最小化）",
-                    "http_status": "HTTP 状态排查",
-                    "missing_module": "Python 缺包排查",
-                }.get(state.query_mode, state.query_mode))
-                query_summary_var.set(f"当前条件：{state.query_summary}")
-                if status_var.get() != state.status_input_text:
-                    status_var.set(state.status_input_text)
-                if modules_var.get() != state.modules_input_text:
-                    modules_var.set(state.modules_input_text)
-                clue_var.set("保留线索\n" + ("\n".join(state.retained_clues) or "无"))
-                difference_var.set("首次差异\n" + state.first_difference)
-                guidance_var.set("下一步\n" + state.next_step_guidance)
-                if question_var.get() != state.question_text:
-                    question_var.set(state.question_text)
-                if source_text.get("1.0", "end-1c") != state.active_raw_text:
-                    source_text.configure(state="normal")
-                    source_text.delete("1.0", "end")
-                    source_text.insert("1.0", state.active_raw_text)
-                source_text.edit_modified(False)
-                source_text.configure(
-                    state=("normal" if not state.source_labels or state.raw_view_visible else "disabled")
-                )
-                source_list.delete(0, "end")
-                for label in state.source_labels:
-                    source_list.insert("end", label)
-                if state.source_labels:
-                    source_list.selection_clear(0, "end")
-                    source_list.selection_set(state.active_source_index)
-                    source_list.activate(state.active_source_index)
-                if state.source_kinds:
-                    kind_var.set(state.source_kinds[state.active_source_index].value)
-                else:
-                    kind_var.set(state.input_kind.value)
-                review_list.delete(0, "end")
-                for issue in state.actionable_issues:
-                    location = []
-                    if issue.source is not None:
-                        location.append(f"来源 {issue.source}")
-                    if issue.line is not None:
-                        location.append(f"第 {issue.line} 行")
-                    review_list.insert(
-                        "end",
-                        f"{' '.join(location)} {issue.code} · {issue.guidance}".strip(),
-                    )
-                if state.actionable_issues:
-                    review_list.selection_clear(0, "end")
-                    review_list.selection_set(min(selected_issue_index, len(state.actionable_issues) - 1))
-                    review_list.activate(min(selected_issue_index, len(state.actionable_issues) - 1))
-                if preview_text.get("1.0", "end-1c") != state.preview_text:
-                    preview_text.configure(state="normal")
-                    preview_text.delete("1.0", "end")
-                    preview_text.insert("1.0", state.preview_text)
-                preview_text.configure(state="disabled")
-                copy_btn.configure(state="normal" if state.can_copy else "disabled")
-                save_btn.configure(state="normal" if state.can_save else "disabled")
-                retry_enabled = bool(
-                    state.can_save
-                    and state.last_export_result is not None
-                    and state.last_export_result.can_retry
-                )
-                retry_btn.configure(state="normal" if retry_enabled else "disabled")
-            finally:
-                updating_ui = False
-
-    def _on_close() -> None:
-        if controller_ref:
-            controller_ref[0].close()
-        root.destroy()
-
-    root.protocol("WM_DELETE_WINDOW", _on_close)
-
+    view = _TkView(root, save_picker)
     controller = DesktopAppController(
         active_clipboard,
-        file_picker=active_file_picker,
-        view=_View(),
+        file_picker=file_picker if file_picker is not None else _TkFilePicker(),
+        view=view,
         dispatcher=_TkDispatcher(root),
     )
-    controller_ref.append(controller)
+    view.bind(controller)
     root.update_idletasks()
     return root, controller

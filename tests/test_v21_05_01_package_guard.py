@@ -22,12 +22,12 @@ from unittest.mock import patch
 import warnings
 import zipfile
 
-from traceveil.v2 import package_audit
-from traceveil.v2.package_audit import (
+from tools import package_audit
+from tools.package_audit import (
     PackageAuditError,
-    _base_environment,
     _path_or_user_marker_present,
     _standalone_path_leak,
+    build_environment,
     build_wheel_candidate,
     inspect_wheel_inventory,
     verify_wheel_candidate,
@@ -69,6 +69,38 @@ def _isolated_environment() -> dict[str, str]:
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment["PYTHONIOENCODING"] = "utf-8"
     return environment
+
+
+class DetachedCandidateScriptTests(unittest.TestCase):
+    def test_detached_script_needs_only_its_adjacent_standard_library_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / SCRIPT.name
+            shutil.copyfile(SCRIPT, script)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            wheel = root / "traceveil-0.1.0-py3-none-any.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("traceveil/__init__.py", "raise RuntimeError('not an import')")
+                archive.writestr("traceveil-0.1.0.dist-info/METADATA", "Name: traceveil\nVersion: 0.1.0\n\n")
+
+            def run(action):
+                return subprocess.run(
+                    [sys.executable, "-I", "-B", str(script), action, "--wheel", str(wheel)],
+                    cwd=runtime, env=_isolated_environment(), capture_output=True, text=True, timeout=30,
+                )
+
+            unavailable = run("--inspect-inventory")
+            self.assertEqual(unavailable.returncode, 2)
+            self.assertEqual(json.loads(unavailable.stdout)["error"]["code"], "candidate_guard_unavailable")
+            shutil.copyfile(package_audit.__file__, root / "package_audit.py")
+            inventory = run("--inspect-inventory")
+            self.assertEqual(inventory.returncode, 1, inventory.stderr)
+            self.assertIn("legacy_package_missing_v2", json.loads(inventory.stdout)["blocking_reasons"])
+            rejected = run("--verify")
+            self.assertEqual(rejected.returncode, 2)
+            self.assertEqual(json.loads(rejected.stdout)["error"]["code"], "legacy_package_missing_v2")
+            self.assertEqual(list(runtime.iterdir()), [])
 
 
 class V210501PackageGuardTests(unittest.TestCase):
@@ -222,19 +254,40 @@ class V210501PackageGuardTests(unittest.TestCase):
             self.assertEqual(result["candidate_sha256"], _digest(self.wheel))
             self.assertNotIn(str(PROJECT), process.stdout)
 
+            script = root / SCRIPT.name
+            shutil.copyfile(SCRIPT, script)
+            detached_guard.rename(root / "package_audit.py")
+            command = subprocess.run(
+                [sys.executable, "-I", "-B", str(script), "--verify", "--wheel", str(self.wheel),
+                 "--manifest", str(self.manifest_path)],
+                cwd=cwd, env=_isolated_environment(), capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(command.returncode, 0, command.stderr)
+            self.assertEqual(json.loads(command.stdout), result)
+
     def test_install_smoke_runs_four_commands_from_fresh_venv(self):
         result = verify_wheel_candidate(self.wheel, manifest_path=self.manifest_path, install_smoke=True)
         self.assertEqual(result["status"], "pass")
         self.assertTrue(result["installed_from_isolated_environment"])
         self.assertTrue({"--version", "demo", "scan", "prepare", "audit"} <= set(result["successful_smoke_steps"]))
         self.assertIn("headless-tkinter-blocked", result["successful_smoke_steps"])
-        self.assertFalse({"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"} & set(_base_environment(isolated=True)))
+        self.assertIn("console-script", result["successful_smoke_steps"])
+        self.assertFalse({"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"} & set(build_environment(isolated=True)))
         public = json.dumps(result, ensure_ascii=False)
         self.assertNotIn(str(PROJECT), public)
         self.assertNotIn(str(Path.home()), public)
         for sensitive in SECRET_SENTINELS:
             self.assertNotIn(sensitive, public)
         self.assertEqual(_artifact_paths(), self.artifacts_before)
+
+    def test_checkout_audit_compares_source_even_when_archive_record_is_consistent(self):
+        with tempfile.TemporaryDirectory(dir=self.scratch) as temporary:
+            changed = self._rewrite_wheel(
+                Path(temporary) / "changed", change="traceveil/v2/service.py", recompute_record=True,
+            )
+            with self.assertRaises(PackageAuditError) as raised:
+                package_audit.audit_wheel_archive(changed, source_root=PROJECT)
+            self.assertEqual(raised.exception.code, "forbidden_archive_member")
 
     def test_same_filename_changed_wheel_is_rejected_by_original_manifest(self):
         with tempfile.TemporaryDirectory(dir=self.scratch) as temporary:
@@ -260,6 +313,8 @@ class V210501PackageGuardTests(unittest.TestCase):
     def test_all_core_modules_and_share_assets_are_required_without_manifest(self):
         missing_members = (
             ("traceveil/v2/verify_privacy.py", "candidate_member_missing"),
+            ("traceveil-0.1.0.dist-info/licenses/LICENSE", "invalid_candidate_archive"),
+            ("traceveil-0.1.0.dist-info/entry_points.txt", "invalid_candidate_archive"),
             (
                 "traceveil-0.1.0.data/data/share/traceveil/schemas/suricata.json",
                 "candidate_data_missing",
@@ -272,6 +327,16 @@ class V210501PackageGuardTests(unittest.TestCase):
                         Path(temporary) / str(index), omit=member, recompute_record=True,
                     )
                     self._assert_rejected(changed, code)
+
+    def test_installed_console_entry_point_must_match_project_script(self):
+        with tempfile.TemporaryDirectory(dir=self.scratch) as temporary:
+            changed = self._rewrite_wheel(
+                Path(temporary) / "changed-entry-point",
+                change="traceveil-0.1.0.dist-info/entry_points.txt",
+                change_bytes=b"\ntraceveil = traceveil.cli:missing\n",
+                recompute_record=True,
+            )
+            self._assert_rejected(changed, "invalid_candidate_entry_point")
 
     def test_collaboration_logs_and_frozen_data_are_forbidden(self):
         members = (
@@ -315,6 +380,34 @@ class V210501PackageGuardTests(unittest.TestCase):
                     altered.writestr(item, value)
             self._assert_rejected(changed, "invalid_candidate_metadata")
 
+    def test_utf8_headers_produce_fixed_errors_and_text_inventory(self):
+        with tempfile.TemporaryDirectory(dir=self.scratch) as temporary:
+            path = Path(temporary) / self.wheel.name
+            for field, value, code in (
+                ("Name", "本地包", "invalid_candidate_metadata"),
+                ("Version", "一", "invalid_candidate_metadata"),
+                ("Tag", "py3-none-任意", "invalid_candidate_metadata"),
+                ("Requires-Dist", "合成甲\nRequires-Dist: 合成乙", "unexpected_runtime_dependency"),
+            ):
+                with self.subTest(field=field):
+                    with zipfile.ZipFile(self.wheel) as original, zipfile.ZipFile(path, "w") as changed:
+                        for member in original.infolist():
+                            raw = original.read(member)
+                            if member.filename.endswith(".dist-info/METADATA"):
+                                raw = (
+                                    f"Name: {value if field == 'Name' else 'traceveil'}\n"
+                                    f"Version: {value if field == 'Version' else '0.1.0'}\n"
+                                ).encode()
+                                if field == "Requires-Dist":
+                                    raw += f"Requires-Dist: {value}\n".encode()
+                            if member.filename.endswith(".dist-info/WHEEL") and field == "Tag":
+                                raw = raw.replace(b"Tag: py3-none-any", f"Tag: {value}".encode())
+                            changed.writestr(member, raw)
+                    self._assert_rejected(path, code)
+                    if field == "Requires-Dist":
+                        inventory = inspect_wheel_inventory(path)
+                        self.assertCountEqual(inventory["runtime_dependencies"], ["合成甲", "合成乙"])
+
     def test_foreign_user_path_detection_allows_only_known_synthetic_names(self):
         paths = (
             b"source=/home/alice/private.jsonl",
@@ -347,7 +440,7 @@ class V210501PackageGuardTests(unittest.TestCase):
             with self.subTest(unavailable=sorted(unavailable)):
                 def find_spec(name, *args, **kwargs):
                     return None if name in unavailable else original(name, *args, **kwargs)
-                with patch("traceveil.v2.package_audit.importlib.util.find_spec", side_effect=find_spec):
+                with patch("tools.package_audit.importlib.util.find_spec", side_effect=find_spec):
                     with self.assertRaises(PackageAuditError) as raised:
                         package_audit._detect_build_tools()
                 self.assertEqual(raised.exception.code, "missing_build_dependency")
@@ -365,12 +458,33 @@ class V210501PackageGuardTests(unittest.TestCase):
             for index, raw in enumerate((
                 '{"format":"traceveil-candidate-manifest-v1","format":"changed"}',
                 '{"format":"traceveil-candidate-manifest-v1","version":NaN}',
+                '[' * 2000 + ']' * 2000,
             )):
                 with self.subTest(index=index):
                     manifest_path = Path(temporary) / f"bad-{index}.json"
                     manifest_path.write_text(raw, encoding="utf-8")
                     with self.assertRaises(PackageAuditError):
                         verify_wheel_candidate(self.wheel, manifest_path=manifest_path)
+
+    def test_manifest_wrong_field_types_and_invalid_unicode_use_fixed_error_codes(self):
+        with tempfile.TemporaryDirectory(dir=self.scratch) as temporary:
+            path = Path(temporary) / "manifest.json"
+            for key, value in (
+                ("build_tools.builder.name", []),
+                ("build_tools.builder.name", {}),
+                ("build_tools.builder.version", 1),
+                ("build_tools.platform.system", []),
+                ("successful_smoke_steps", ["\ud800"]),
+            ):
+                with self.subTest(key=key, value=value):
+                    manifest = copy.deepcopy(self.manifest)
+                    target = manifest
+                    *parts, name = key.split(".")
+                    for part in parts:
+                        target = target[part]
+                    target[name] = value
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    self._assert_rejected(self.wheel, "invalid_candidate_manifest", manifest_path=path)
 
     def test_manifest_metadata_and_member_hashes_are_checked_independently(self):
         altered = []

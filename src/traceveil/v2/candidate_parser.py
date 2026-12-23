@@ -1,14 +1,7 @@
-"""Independent external candidate byte parser and source-alignment checker (V2-03-05).
+"""Independent native and external candidate parsing and source alignment.
 
-Design invariants:
-- Parses final candidate bytes (``traceveil-share-v1`` Markdown or pure JSONL)
-  independently without invoking any generator, renderer, or mapping table.
-- Retains full decoded candidate text and any extra prose lines (redacted from
-  ``repr`` and public dicts) so downstream residual checks (V2-03-06) can scan
-  every visible byte even when the envelope requires review.
-- Separates hard syntax/encoding/size errors (``SectionStatus.ERROR``, exit 2)
-  from unprovable integrity/alignment/version cases (``SectionStatus.REVIEW``,
-  exit 3) and clean 1-to-1 aligned candidates (``SectionStatus.PASS``, exit 0).
+Raw text and extra prose stay private for residual checks, even on malformed
+or unverifiable input. Syntax errors and missing evidence have distinct exits.
 """
 
 from __future__ import annotations
@@ -16,18 +9,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
-import math
 import re
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from .contracts import (
     ALLOWED_RECORD_FIELDS,
-    MARKDOWN_HEADING,
     MAX_CANDIDATE_BYTES,
     MAX_SOURCES,
-    SHARE_FORMAT,
     ContractError,
+    parse_json_object,
+    request_record_kind,
+    strict_json_loads,
+    thaw_json_value,
     validate_version,
     SUPPORTED_SHARE_FORMATS,
     SUPPORTED_PROFILES,
@@ -45,83 +39,22 @@ _MAX_JSON_VALUE_DEPTH = 64
 _MAX_JSON_VALUE_NODES = 8192
 
 
-class _JsonSyntaxFailure(Exception):
-    def __init__(self, code: str) -> None:
-        self.code = code
-        super().__init__(code)
-
-
-def _strict_parse_json_line(line: str) -> Any:
-    def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise _JsonSyntaxFailure("duplicate_json_key")
-            result[key] = value
-        return result
-
-    def _reject_nonfinite(_token: str) -> Any:
-        raise _JsonSyntaxFailure("nonfinite_json_number")
-
-    try:
-        return json.loads(
-            line,
-            object_pairs_hook=_reject_duplicates,
-            parse_constant=_reject_nonfinite,
-        )
-    except _JsonSyntaxFailure:
-        raise
-    except RecursionError:
-        raise _JsonSyntaxFailure("input_too_deep") from None
-    except (ValueError, OverflowError):
-        raise _JsonSyntaxFailure("invalid_json") from None
-
-
 def _freeze_value(value: Any) -> Any:
-    """Freeze JSON values iteratively under explicit depth and node budgets."""
-    tasks: list[tuple[str, Any, int]] = [("visit", value, 0)]
-    results: list[Any] = []
+    """Freeze decoded candidate JSON under per-record structural limits."""
     nodes = 0
 
-    while tasks:
-        operation, current, depth = tasks.pop()
-        if operation == "finish_list":
-            count = current
-            children = results[-count:] if count else []
-            if count:
-                del results[-count:]
-            results.append(tuple(children))
-            continue
-        if operation == "finish_dict":
-            keys = current
-            count = len(keys)
-            children = results[-count:] if count else []
-            if count:
-                del results[-count:]
-            results.append(MappingProxyType(dict(zip(keys, children))))
-            continue
-
+    def freeze(item: Any, depth: int) -> Any:
+        nonlocal nodes
         nodes += 1
         if depth > _MAX_JSON_VALUE_DEPTH or nodes > _MAX_JSON_VALUE_NODES:
-            raise _JsonSyntaxFailure("candidate_structure_budget_exceeded")
-        if current is None or type(current) in (bool, int, str):
-            results.append(current)
-        elif type(current) is float:
-            if not math.isfinite(current):
-                raise _JsonSyntaxFailure("nonfinite_json_number")
-            results.append(current)
-        elif isinstance(current, list):
-            tasks.append(("finish_list", len(current), depth))
-            tasks.extend(("visit", child, depth + 1) for child in reversed(current))
-        elif isinstance(current, dict):
-            items = tuple(current.items())
-            keys = tuple(key for key, _child in items)
-            tasks.append(("finish_dict", keys, depth))
-            tasks.extend(("visit", child, depth + 1) for _key, child in reversed(items))
-        else:
-            results.append(current)
+            raise ContractError("candidate_structure_budget_exceeded")
+        if type(item) is dict:
+            return MappingProxyType({key: freeze(child, depth + 1) for key, child in item.items()})
+        if type(item) is list:
+            return tuple(freeze(child, depth + 1) for child in item)
+        return item
 
-    return results[0]
+    return freeze(value, 0)
 
 
 def _json_failure_result(
@@ -133,6 +66,8 @@ def _json_failure_result(
     line: int | None = None,
     extra_prose: tuple[str, ...] = (),
 ) -> ParsedExternalCandidate:
+    if code == "invalid_unicode":
+        code = "invalid_utf8"
     if code in {"input_too_deep", "candidate_structure_budget_exceeded"}:
         return _review_unstructured(
             "candidate_structure_budget_exceeded",
@@ -222,11 +157,7 @@ class ParsedExternalCandidate:
 
 
 def _dedupe_codes(issues: Sequence[IssueRef]) -> tuple[str, ...]:
-    seen: list[str] = []
-    for item in issues:
-        if item.code not in seen:
-            seen.append(item.code)
-    return tuple(seen)
+    return tuple(dict.fromkeys(item.code for item in issues))
 
 
 def _error_result(
@@ -366,24 +297,8 @@ def _extract_envelope(
     jsonl_blocks = [b for b in blocks if b[2] == "jsonl"]
     if has_declared_heading or jsonl_blocks:
         if not jsonl_blocks:
-            if has_declared_heading:
-                return (
-                    EnvelopeFormat.MARKDOWN,
-                    [],
-                    tuple(lines),
-                    [],
-                    ("invalid_envelope", 1),
-                )
-            return (
-                None,
-                [],
-                tuple(lines),
-                [IssueRef(code="unsupported_candidate_format", section="coverage", severity="review")],
-                None,
-            )
-
-        target_block = jsonl_blocks[0]
-        open_idx, close_idx, _lang, body = target_block
+            return (EnvelopeFormat.MARKDOWN, [], tuple(lines), [], ("invalid_envelope", 1))
+        open_idx, close_idx, _lang, body = jsonl_blocks[0]
         is_declared = has_declared_heading or (
             bool(body) and _looks_like_traceveil_header_text(body[0][1])
         )
@@ -399,16 +314,11 @@ def _extract_envelope(
         issues: list[IssueRef] = []
         extra_prose: list[str] = []
 
-        # Canonical Markdown header is line 0 == MARKDOWN_HEADING, line 1 == "", line 2 == fence,
-        # and close_idx == len(lines) - 1 with a single fenced block.
         prefix_lines = lines[:open_idx]
         suffix_lines = lines[close_idx + 1 :]
         canonical_prefix = len(prefix_lines) == 2 and prefix_lines[0] in _ALLOWED_MARKDOWN_HEADINGS and prefix_lines[1] == ""
         if not canonical_prefix:
             extra_prose.extend(ln for ln in prefix_lines if ln not in _ALLOWED_MARKDOWN_HEADINGS and ln != "")
-            if not any(ln in _ALLOWED_MARKDOWN_HEADINGS for ln in prefix_lines):
-                # Modified or missing canonical heading still counts as extra/altered envelope prose.
-                extra_prose = [ln for ln in prefix_lines if ln != ""]
             issues.append(
                 IssueRef(
                     code="extra_envelope_prose",
@@ -440,8 +350,8 @@ def _extract_envelope(
     stripped = first_line.lstrip()
     if stripped.startswith("{"):
         try:
-            first_obj = _strict_parse_json_line(first_line)
-        except _JsonSyntaxFailure as exc:
+            first_obj = strict_json_loads(first_line)
+        except ContractError as exc:
             if _looks_like_traceveil_header_text(first_line):
                 return (EnvelopeFormat.JSONL, [], tuple(lines), [], (exc.code, 1))
             return (
@@ -470,468 +380,146 @@ def _extract_envelope(
     )
 
 
-def _parse_native_candidate(
-    raw_bytes: bytes,
-    *,
-    expected_positions: Sequence[tuple[int, int]] | None = None,
-) -> ParsedExternalCandidate:
-    """Parse final candidate bytes independently and verify version, order, and alignment."""
-    if type(raw_bytes) is not bytes:
-        return _error_result("invalid_candidate_bytes", byte_length=0)
-    byte_len = len(raw_bytes)
-    if byte_len > MAX_CANDIDATE_BYTES:
-        return _error_result("candidate_too_large", byte_length=byte_len)
-    if byte_len == 0:
-        return _review_unstructured(
-            "empty_candidate",
-            byte_length=0,
-            raw_text="",
-        )
-    try:
-        raw_text = raw_bytes.decode("utf-8")
-    except UnicodeError:
-        return _error_result("invalid_utf8", byte_length=byte_len)
+_HEADER_KEYS = frozenset({"format", "version", "profile", "question"})
+_RECORD_KEYS = frozenset({"source", "record", "kind", "fields"})
+_Position = tuple[int, int]
 
-    envelope_format, json_lines, extra_prose, issues, hard_error = _extract_envelope(raw_text)
-    if hard_error is not None:
-        err_code, err_line = hard_error
-        return _json_failure_result(
-            err_code,
-            byte_length=byte_len,
-            envelope_format=envelope_format,
-            line=err_line,
-            raw_text=raw_text,
-            extra_prose=extra_prose,
-        )
 
-    if envelope_format is None:
-        reason_codes = _dedupe_codes(issues) or ("unsupported_candidate_format",)
-        return ParsedExternalCandidate(
-            status=SectionStatus.REVIEW,
-            envelope_format=None,
-            profile=None,
-            synthetic_demo=False,
-            records=(),
-            aligned_positions=(),
-            missing_positions=tuple(expected_positions) if expected_positions else (),
-            unexpected_positions=(),
-            byte_length=byte_len,
-            issues=tuple(issues),
-            reason_codes=reason_codes,
-            header=None,
-            question=None,
-            extra_prose_lines=extra_prose,
-            raw_text=raw_text,
-        )
-
-    if not json_lines:
-        issues.append(IssueRef(code="empty_candidate_records", section="coverage", severity="review"))
-        return ParsedExternalCandidate(
-            status=SectionStatus.REVIEW,
-            envelope_format=envelope_format,
-            profile=None,
-            synthetic_demo=False,
-            records=(),
-            aligned_positions=(),
-            missing_positions=tuple(expected_positions) if expected_positions else (),
-            unexpected_positions=(),
-            byte_length=byte_len,
-            issues=tuple(issues),
-            reason_codes=_dedupe_codes(issues),
-            header=None,
-            question=None,
-            extra_prose_lines=extra_prose,
-            raw_text=raw_text,
-        )
-
-    # Parse header line strictly as JSON (declared envelope syntax error -> ERROR).
-    header_line_no, header_line = json_lines[0]
-    if not header_line.strip():
-        return _error_result(
-            "invalid_json",
-            byte_length=byte_len,
-            envelope_format=envelope_format,
-            line=header_line_no,
-            raw_text=raw_text,
-            extra_prose=extra_prose,
-        )
-    try:
-        header_raw = _strict_parse_json_line(header_line)
-    except _JsonSyntaxFailure as exc:
-        return _json_failure_result(
-            exc.code,
-            byte_length=byte_len,
-            envelope_format=envelope_format,
-            line=header_line_no,
-            raw_text=raw_text,
-            extra_prose=extra_prose,
-        )
-    if type(header_raw) is not dict:
-        return _error_result(
-            "record_not_object",
-            byte_length=byte_len,
-            envelope_format=envelope_format,
-            line=header_line_no,
-            raw_text=raw_text,
-            extra_prose=extra_prose,
-        )
-
-    try:
-        header_frozen = _freeze_value(header_raw)
-    except _JsonSyntaxFailure as exc:
-        return _json_failure_result(
-            exc.code,
-            byte_length=byte_len,
-            raw_text=raw_text,
-            envelope_format=envelope_format,
-            line=header_line_no,
-            extra_prose=extra_prose,
-        )
-    fmt = header_raw.get("format")
-    version = header_raw.get("version")
-    profile = header_raw.get("profile")
-    question = header_raw.get("question")
-    synthetic_raw = header_raw.get("synthetic_demo", False)
-
-    if type(fmt) is not str or fmt not in SUPPORTED_SHARE_FORMATS:
-        issues.append(
-            IssueRef(
-                code="unsupported_format",
-                section="coverage",
-                severity="review",
-                line=header_line_no,
-            )
-        )
-    if type(version) is not int or isinstance(version, bool):
-        issues.append(
-            IssueRef(
-                code="unsupported_version",
-                section="coverage",
-                severity="review",
-                line=header_line_no,
-            )
-        )
-    elif type(fmt) is str and fmt in SUPPORTED_SHARE_FORMATS:
+def _header_issues(header: dict[str, Any], line: int, title: str | None) -> list[IssueRef]:
+    codes = []
+    fmt, version = header.get("format"), header.get("version")
+    supported = type(fmt) is str and fmt in SUPPORTED_SHARE_FORMATS
+    if not supported:
+        codes.append("unsupported_format")
+    if type(version) is not int:
+        codes.append("unsupported_version")
+    elif supported:
         try:
             validate_version("share", fmt, version)
         except ContractError as exc:
-            issues.append(IssueRef(code=exc.code, section="coverage", severity="review", line=header_line_no))
+            codes.append(exc.code)
+    if not _HEADER_KEYS.issubset(header):
+        codes.append("missing_required_field")
+    if header.keys() - _HEADER_KEYS - {"synthetic_demo"}:
+        codes.append("unexpected_field")
+    profile = header.get("profile")
+    if type(profile) is not str or profile not in SUPPORTED_PROFILES:
+        codes.append("unsupported_profile")
+    if "question" in header and type(header["question"]) is not str:
+        codes.append("invalid_question")
+    issues = [_external_issue(code, line=line) for code in codes]
+    if title is not None and (not supported or title != f"# TraceVeil Share ({fmt})"):
+        issues.append(_external_issue("format_title_mismatch", line=1))
+    if type(header.get("synthetic_demo", False)) is not bool:
+        issues.append(_external_issue("invalid_synthetic_flag", line=line))
+    return issues
 
-    required_header = {"format", "version", "profile", "question"}
-    allowed_header = required_header | {"synthetic_demo"}
-    header_keys = set(header_raw)
-    if required_header - header_keys:
-        issues.append(
-            IssueRef(
-                code="missing_required_field",
-                section="coverage",
-                severity="review",
-                line=header_line_no,
-            )
+
+def _native_record(text: str, line: int, issues: list[IssueRef]) -> ParsedCandidateRecord | None:
+    obj = parse_json_object(text)
+    if not _RECORD_KEYS.issubset(obj):
+        issues.append(_external_issue("missing_required_field", line=line))
+        return None
+    if len(obj) != len(_RECORD_KEYS):
+        issues.append(_external_issue("unexpected_field", line=line))
+    source, index = obj["source"], obj["record"]
+    if type(source) is not int or not 1 <= source <= MAX_SOURCES or type(index) is not int or index < 1:
+        issues.append(_external_issue("invalid_position", line=line))
+        return None
+    fields, kind = obj["fields"], obj["kind"]
+    if type(fields) is not dict:
+        issues.append(_external_issue("invalid_record_fields", source=source, record=index, line=line))
+        return None
+    if type(kind) is not str:
+        kind = "unknown"
+    allowed = ALLOWED_RECORD_FIELDS.get(kind)
+    if allowed is None:
+        issues.append(_external_issue("invalid_record_kind", source=source, record=index, line=line))
+    elif not fields.keys() <= allowed.keys():
+        issues.append(_external_issue("unexpected_record_field", source=source, record=index, line=line))
+    elif any(type(value) not in allowed[key] for key, value in fields.items()):
+        issues.append(_external_issue("invalid_field_type", source=source, record=index, line=line))
+    # Retain unexpected fields for privacy checks even if the record requires review.
+    return ParsedCandidateRecord(source, index, kind, _freeze_value(fields), line, text)
+
+
+def _align_records(
+    records: Sequence[ParsedCandidateRecord], expected: Sequence[_Position] | None, issues: list[IssueRef],
+) -> tuple[tuple[_Position, ...], tuple[_Position, ...], tuple[_Position, ...]]:
+    seen: set[_Position] = set()
+    duplicates: set[_Position] = set()
+    ordered = True
+    previous = (0, 0)
+    for record in records:
+        pos = record.position_key
+        if pos in seen:
+            duplicates.add(pos)
+            issues.append(_external_issue("duplicate_position", source=pos[0], record=pos[1], line=record.line_number))
+        if pos < previous:
+            ordered = False
+            issues.append(_external_issue("unsorted_records", source=pos[0], record=pos[1], line=record.line_number))
+        seen.add(pos)
+        previous = pos
+    if expected is None:
+        aligned = tuple(r.position_key for r in records if r.position_key not in duplicates) if ordered else ()
+        return aligned, (), ()
+    expected_set = expected if isinstance(expected, (set, frozenset)) else set(expected)
+    missing = tuple(pos for pos in expected if pos not in seen)
+    unexpected = [r.position_key for r in records if r.position_key not in expected_set]
+    issues.extend(_external_issue("missing_source_record", source=s, record=i) for s, i in missing)
+    issues.extend(_external_issue("unexpected_source_record", source=s, record=i) for s, i in unexpected)
+    aligned = tuple(pos for pos in expected if pos in seen and pos not in duplicates) if ordered else ()
+    return aligned, missing, tuple(dict.fromkeys(unexpected))
+
+
+def _parse_native_candidate(
+    raw_text: str, byte_length: int, expected_positions: Sequence[_Position] | None,
+) -> ParsedExternalCandidate:
+    envelope, lines, extra, issues, error = _extract_envelope(raw_text)
+    if error is not None:
+        code, line = error
+        return _json_failure_result(
+            code, byte_length=byte_length, envelope_format=envelope, line=line, raw_text=raw_text, extra_prose=extra,
         )
-    if header_keys - allowed_header:
-        issues.append(
-            IssueRef(
-                code="unexpected_field",
-                section="coverage",
-                severity="review",
-                line=header_line_no,
-            )
+    if not lines:
+        if envelope is not None:
+            issues.append(_external_issue("empty_candidate_records"))
+        return ParsedExternalCandidate(
+            status=SectionStatus.REVIEW, envelope_format=envelope, profile=None, synthetic_demo=False,
+            records=(), aligned_positions=(), missing_positions=tuple(expected_positions or ()),
+            unexpected_positions=(), byte_length=byte_length, issues=tuple(issues),
+            reason_codes=_dedupe_codes(issues) or ("unsupported_candidate_format",),
+            extra_prose_lines=extra, raw_text=raw_text,
         )
-
-    valid_profile: str | None = None
-    if type(profile) is str and profile in SUPPORTED_PROFILES:
-        valid_profile = profile
-    else:
-        issues.append(
-            IssueRef(
-                code="unsupported_profile",
-                section="coverage",
-                severity="review",
-                line=header_line_no,
-            )
+    line, header_text = lines[0]
+    records = []
+    try:
+        header = parse_json_object(header_text)
+        frozen_header = _freeze_value(header)
+        title = None
+        if envelope is EnvelopeFormat.MARKDOWN:
+            title = next((ln for ln in raw_text.splitlines() if ln.startswith(_DECLARED_HEADING_PREFIX)), None)
+        issues.extend(_header_issues(header, line, title))
+        for line, text in lines[1:]:
+            record = _native_record(text, line, issues)
+            if record is not None:
+                records.append(record)
+    except ContractError as exc:
+        return _json_failure_result(
+            exc.code, byte_length=byte_length, envelope_format=envelope, line=line, raw_text=raw_text, extra_prose=extra,
         )
-
-    valid_question: str | None = question if type(question) is str else None
-    if question is not None and type(question) is not str:
-        issues.append(
-            IssueRef(
-                code="invalid_question",
-                section="coverage",
-                severity="review",
-                line=header_line_no,
-            )
-        )
-
-    valid_query = None
-    declared_title = next((line for line in raw_text.splitlines() if line.startswith(_DECLARED_HEADING_PREFIX)), None)
-    canonical_title = f"# TraceVeil Share ({fmt})" if fmt in SUPPORTED_SHARE_FORMATS else None
-    if declared_title is not None and declared_title != canonical_title:
-        issues.append(IssueRef(code="format_title_mismatch", section="coverage", severity="review", line=1))
-
-    synthetic_demo = synthetic_raw if type(synthetic_raw) is bool else False
-    if type(synthetic_raw) is not bool:
-        issues.append(
-            IssueRef(
-                code="invalid_synthetic_flag",
-                section="coverage",
-                severity="review",
-                line=header_line_no,
-            )
-        )
-
-    # Parse all record lines strictly as JSON.
-    parsed_records: list[ParsedCandidateRecord] = []
-    seen_positions: set[tuple[int, int]] = set()
-    duplicate_positions: set[tuple[int, int]] = set()
-    previous_position: tuple[int, int] | None = None
-    is_ordered = True
-
-    for line_no, raw_line in json_lines[1:]:
-        if not raw_line.strip():
-            return _error_result(
-                "invalid_json",
-                byte_length=byte_len,
-                envelope_format=envelope_format,
-                line=line_no,
-                raw_text=raw_text,
-                extra_prose=extra_prose,
-            )
-        try:
-            obj = _strict_parse_json_line(raw_line)
-        except _JsonSyntaxFailure as exc:
-            return _json_failure_result(
-                exc.code,
-                byte_length=byte_len,
-                envelope_format=envelope_format,
-                line=line_no,
-                raw_text=raw_text,
-                extra_prose=extra_prose,
-            )
-        if type(obj) is not dict:
-            return _error_result(
-                "record_not_object",
-                byte_length=byte_len,
-                envelope_format=envelope_format,
-                line=line_no,
-                raw_text=raw_text,
-                extra_prose=extra_prose,
-            )
-
-        rec_keys = set(obj)
-        required_rec = {"source", "record", "kind", "fields"}
-        if required_rec - rec_keys:
-            issues.append(
-                IssueRef(
-                    code="missing_required_field",
-                    section="coverage",
-                    severity="review",
-                    line=line_no,
-                )
-            )
-            continue
-        if rec_keys - required_rec:
-            issues.append(
-                IssueRef(
-                    code="unexpected_field",
-                    section="coverage",
-                    severity="review",
-                    line=line_no,
-                )
-            )
-
-        src = obj["source"]
-        rec_idx = obj["record"]
-        raw_kind = obj["kind"]
-        raw_fields = obj["fields"]
-
-        if (
-            type(src) is not int
-            or type(rec_idx) is not int
-            or src < 1
-            or src > MAX_SOURCES
-            or rec_idx < 1
-        ):
-            issues.append(
-                IssueRef(
-                    code="invalid_position",
-                    section="coverage",
-                    severity="review",
-                    line=line_no,
-                )
-            )
-            continue
-
-        if type(raw_fields) is not dict:
-            issues.append(
-                IssueRef(
-                    code="invalid_record_fields",
-                    section="coverage",
-                    severity="review",
-                    source=src,
-                    record=rec_idx,
-                    line=line_no,
-                )
-            )
-            continue
-
-        parsed_kind_enum: RecordKind | None = None
-        if type(raw_kind) is str:
-            try:
-                parsed_kind_enum = RecordKind(raw_kind)
-            except ValueError:
-                parsed_kind_enum = None
-        if parsed_kind_enum is None:
-            issues.append(
-                IssueRef(
-                    code="invalid_record_kind",
-                    section="coverage",
-                    severity="review",
-                    source=src,
-                    record=rec_idx,
-                    line=line_no,
-                )
-            )
-        else:
-            allowed_keys = ALLOWED_RECORD_FIELDS[parsed_kind_enum]
-            for field_key in raw_fields:
-                if field_key not in allowed_keys:
-                    issues.append(
-                        IssueRef(
-                            code="unexpected_record_field",
-                            section="coverage",
-                            severity="review",
-                            source=src,
-                            record=rec_idx,
-                            line=line_no,
-                        )
-                    )
-                    break
-
-        pos = (src, rec_idx)
-        if pos in seen_positions:
-            duplicate_positions.add(pos)
-            issues.append(
-                IssueRef(
-                    code="duplicate_position",
-                    section="coverage",
-                    severity="review",
-                    source=src,
-                    record=rec_idx,
-                    line=line_no,
-                )
-            )
-        if previous_position is not None and pos < previous_position:
-            is_ordered = False
-            issues.append(
-                IssueRef(
-                    code="unsorted_records",
-                    section="coverage",
-                    severity="review",
-                    source=src,
-                    record=rec_idx,
-                    line=line_no,
-                )
-            )
-        seen_positions.add(pos)
-        previous_position = pos
-
-        try:
-            frozen_fields = _freeze_value(raw_fields)
-        except _JsonSyntaxFailure as exc:
-            return _json_failure_result(
-                exc.code,
-                byte_length=byte_len,
-                raw_text=raw_text,
-                envelope_format=envelope_format,
-                line=line_no,
-                extra_prose=extra_prose,
-            )
-        parsed_records.append(
-            ParsedCandidateRecord(
-                source=src,
-                record=rec_idx,
-                kind=raw_kind if type(raw_kind) is str else "unknown",
-                fields=frozen_fields,
-                line_number=line_no,
-                raw_line=raw_line,
-            )
-        )
-
-    if not parsed_records:
-        issues.append(
-            IssueRef(code="empty_candidate_records", section="coverage", severity="review")
-        )
-
-    # Alignment against expected source positions when provided.
-    aligned_positions: tuple[tuple[int, int], ...]
-    missing_positions: tuple[tuple[int, int], ...]
-    unexpected_positions: tuple[tuple[int, int], ...]
-
-    if expected_positions is not None:
-        expected_tuple = tuple(expected_positions)
-        expected_set = set(expected_tuple)
-        parsed_positions = [r.position_key for r in parsed_records]
-        parsed_set = set(parsed_positions)
-
-        missing = [pos for pos in expected_tuple if pos not in parsed_set]
-        unexpected = [pos for pos in parsed_positions if pos not in expected_set]
-        for pos in missing:
-            issues.append(
-                IssueRef(
-                    code="missing_source_record",
-                    section="coverage",
-                    severity="review",
-                    source=pos[0],
-                    record=pos[1],
-                )
-            )
-        for pos in unexpected:
-            issues.append(
-                IssueRef(
-                    code="unexpected_source_record",
-                    section="coverage",
-                    severity="review",
-                    source=pos[0],
-                    record=pos[1],
-                )
-            )
-        aligned = [
-            pos
-            for pos in expected_tuple
-            if pos in parsed_set and pos not in duplicate_positions
-        ]
-        aligned_positions = tuple(aligned) if is_ordered else ()
-        missing_positions = tuple(missing)
-        unexpected_positions = tuple(dict.fromkeys(unexpected))
-    else:
-        aligned_positions = (
-            tuple(r.position_key for r in parsed_records if r.position_key not in duplicate_positions)
-            if is_ordered
-            else ()
-        )
-        missing_positions = ()
-        unexpected_positions = ()
-
-    final_status = SectionStatus.REVIEW if issues else SectionStatus.PASS
-    reason_codes = _dedupe_codes(issues) if issues else ("candidate_aligned",)
-
+    if not records:
+        issues.append(_external_issue("empty_candidate_records"))
+    aligned, missing, unexpected = _align_records(records, expected_positions, issues)
+    profile, question = header.get("profile"), header.get("question")
     return ParsedExternalCandidate(
-        status=final_status,
-        envelope_format=envelope_format,
-        profile=valid_profile,
-        synthetic_demo=synthetic_demo,
-        records=tuple(parsed_records),
-        aligned_positions=aligned_positions,
-        missing_positions=missing_positions,
-        unexpected_positions=unexpected_positions,
-        byte_length=byte_len,
-        issues=tuple(issues),
-        reason_codes=reason_codes,
-        header=header_frozen,
-        question=valid_question,
-        extra_prose_lines=extra_prose,
-        raw_text=raw_text,
+        status=SectionStatus.REVIEW if issues else SectionStatus.PASS,
+        envelope_format=envelope, profile=profile if type(profile) is str and profile in SUPPORTED_PROFILES else None,
+        synthetic_demo=header.get("synthetic_demo") is True, records=tuple(records),
+        aligned_positions=aligned, missing_positions=missing, unexpected_positions=unexpected,
+        byte_length=byte_length, issues=tuple(issues), reason_codes=_dedupe_codes(issues) or ("candidate_aligned",),
+        header=frozen_header, question=question if type(question) is str else None,
+        extra_prose_lines=extra, raw_text=raw_text,
     )
 
 
@@ -951,6 +539,7 @@ _EXTERNAL_REDACTION_VALUES = frozenset(
 _EXTERNAL_FRAME_TAGS = frozenset({"traceback_frame", "frame"})
 _EXTERNAL_EXCEPTION_TAGS = frozenset({"traceback_exception", "exception"})
 _EXTERNAL_REPEAT_TAGS = frozenset({"traceback_repeat", "repeat"})
+_EXTERNAL_METADATA = frozenset({"source", "record", "kind", "type", "record_type"})
 
 
 def _external_issue(
@@ -1006,127 +595,78 @@ def _claim_issues(
     return claims
 
 
-def _external_record_fields(
+def _external_traceback_fields(
+    value: Mapping[str, Any], kind: RecordKind,
+) -> tuple[str | None, dict[str, Any], list[IssueRef]]:
+    issues: list[IssueRef] = []
+    schema = ALLOWED_RECORD_FIELDS[kind]
+    if value.keys() - _EXTERNAL_METADATA - schema.keys():
+        issues.append(_external_issue("unexpected_record_field"))
+    fields = {name: value[name] for name in schema if name in value}
+    if not fields.keys() - {"file_id"}:
+        return None, {}, issues
+    for name, item in fields.items():
+        # A third-party frame must provide a concrete line number if present.
+        if item is None or type(item) not in schema[name]:
+            issues.append(_external_issue("invalid_external_field"))
+            if kind is RecordKind.TRACEBACK_EXCEPTION and str in schema[name]:
+                fields[name] = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        elif name == "message" and item.strip().lower() in _EXTERNAL_REDACTION_VALUES:
+            fields[name] = "[REMOVED]"
+    return str(kind), fields, issues
+
+
+def _external_request_fields(
     value: Mapping[str, Any],
 ) -> tuple[str | None, dict[str, Any], list[IssueRef]]:
-    """Map one third-party record while preserving the traceback trust boundary."""
-    issues: list[IssueRef] = []
-    tag = next(
-        (value[key] for key in ("kind", "type", "record_type") if key in value),
-        None,
-    )
-    normalized_tag = tag.strip().lower() if type(tag) is str else ""
-
-    if normalized_tag in _EXTERNAL_FRAME_TAGS:
-        names = ("chain_index", "frame_index", "file", "file_id", "line", "function", "code")
-        allowed = set(names) | {"source", "record", "kind", "type", "record_type"}
-        if set(value) - allowed:
-            issues.append(_external_issue("unexpected_record_field"))
-        fields = {name: value[name] for name in names if name in value}
-        if not any(name in fields for name in ("chain_index", "frame_index", "file", "line", "function", "code")):
-            return None, {}, issues
-        for name in ("chain_index", "frame_index", "line"):
-            if name in fields and type(fields[name]) is not int:
-                issues.append(_external_issue("invalid_external_field"))
-        for name in ("file", "file_id", "function", "code"):
-            if name in fields and type(fields[name]) is not str:
-                issues.append(_external_issue("invalid_external_field"))
-        return str(RecordKind.TRACEBACK_FRAME), fields, issues
-
-    if normalized_tag in _EXTERNAL_EXCEPTION_TAGS:
-        names = ("chain_index", "relation", "exception_type", "message", "missing_module")
-        allowed = set(names) | {"source", "record", "kind", "type", "record_type"}
-        if set(value) - allowed:
-            issues.append(_external_issue("unexpected_record_field"))
-        fields = {name: value[name] for name in names if name in value}
-        if not any(name in fields for name in ("chain_index", "relation", "exception_type", "message", "missing_module")):
-            return None, {}, issues
-        if "message" in fields and type(fields["message"]) is str:
-            if fields["message"].strip().lower() in _EXTERNAL_REDACTION_VALUES:
-                fields["message"] = "[REMOVED]"
-        for name in ("chain_index",):
-            if name in fields and type(fields[name]) is not int:
-                issues.append(_external_issue("invalid_external_field"))
-        for name in ("relation", "exception_type", "message", "missing_module"):
-            if name in fields and type(fields[name]) is not str:
-                issues.append(_external_issue("invalid_external_field"))
-                fields[name] = json.dumps(fields[name], ensure_ascii=False, sort_keys=True)
-        return str(RecordKind.TRACEBACK_EXCEPTION), fields, issues
-
-    if normalized_tag in _EXTERNAL_REPEAT_TAGS:
-        allowed = {
-            "source", "record", "kind", "type", "record_type", "chain_index",
-            "frame_index", "count", "repeat_count",
-        }
-        if set(value) - allowed:
-            issues.append(_external_issue("unexpected_record_field"))
-        return None, {}, issues
+    schema = ALLOWED_RECORD_FIELDS[RecordKind.REQUEST_RECORD]
+    aliases = [value[name] for name in ("request_id", "req", "request") if name in value]
+    if not aliases and schema.keys().isdisjoint(value):
+        return None, {}, []
 
     fields: dict[str, Any] = {}
-    request_names = [name for name in ("request_id", "req", "request") if name in value]
-    request_values = [value[name] for name in request_names]
-    if len(request_values) > 1:
-        first_request = request_values[0]
-        if any(type(item) is not type(first_request) or item != first_request for item in request_values[1:]):
+    issues: list[IssueRef] = []
+    if aliases:
+        request, *others = aliases
+        if any(type(item) is not type(request) or item != request for item in others):
             issues.append(_external_issue("ambiguous_external_request_field"))
-    if request_names:
-        request = request_values[0]
         if type(request) in (str, int) and request != "":
             fields["request"] = request
         else:
             issues.append(_external_issue("invalid_external_field"))
-        if any(type(item) not in (str, int) or item == "" for item in request_values[1:]):
+        if any(type(item) not in (str, int) or item == "" for item in others):
             issues.append(_external_issue("invalid_external_field"))
 
-    recognized_http_names = {
-        "status", "event", "line", "file", "file_id", "authorization",
-        "host", "user", "email", "ip", "message",
-    }
-    has_http_shape = bool(request_names or recognized_http_names.intersection(value))
-    if not has_http_shape:
-        return None, {}, issues
-
-    for name in ("status", "line"):
-        if name not in value:
-            continue
-        if type(value[name]) is int:
-            fields[name] = value[name]
-        else:
-            issues.append(_external_issue("invalid_external_field"))
-    for name in ("event", "file", "file_id", "host", "user", "email", "ip", "message"):
-        if name not in value:
+    # Keep vendor metadata in the raw text for privacy checks. Only mapped
+    # columns contribute to the digest and the request-correlation check.
+    for name, expected in schema.items():
+        if name == "request" or name not in value:
             continue
         item = value[name]
-        if type(item) is str:
-            fields[name] = item
-        else:
+        if type(item) not in expected:
             issues.append(_external_issue("invalid_external_field"))
-            fields[name] = json.dumps(item, ensure_ascii=False, sort_keys=True)
-    if "authorization" in value:
-        auth = value["authorization"]
-        if type(auth) is str and auth.strip().lower() in _EXTERNAL_REDACTION_VALUES:
-            fields["authorization"] = "[REMOVED]"
-        elif type(auth) is str:
-            fields["authorization"] = auth
-        else:
-            issues.append(_external_issue("invalid_external_field"))
-            fields["authorization"] = json.dumps(auth, ensure_ascii=False, sort_keys=True)
-
-    if "status" in fields and "event" not in fields and "line" not in fields:
-        kind = RecordKind.REQUEST_GATEWAY
-    elif "event" in fields or "line" in fields:
-        kind = RecordKind.REQUEST_APP
-    else:
-        kind = RecordKind.REQUEST_RECORD
-    return str(kind), fields, issues
+            if str not in expected:
+                continue
+            item = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        elif name == "authorization" and item.strip().lower() in _EXTERNAL_REDACTION_VALUES:
+            item = "[REMOVED]"
+        fields[name] = item
+    return str(request_record_kind(fields)), fields, issues
 
 
-def _thaw_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {key: _thaw_value(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return [_thaw_value(item) for item in value]
-    return value
+def _external_record_fields(
+    value: Mapping[str, Any],
+) -> tuple[str | None, dict[str, Any], list[IssueRef]]:
+    tag = next((value[key] for key in ("kind", "type", "record_type") if key in value), None)
+    tag = tag.strip().lower() if type(tag) is str else ""
+    if tag in _EXTERNAL_FRAME_TAGS:
+        return _external_traceback_fields(value, RecordKind.TRACEBACK_FRAME)
+    if tag in _EXTERNAL_EXCEPTION_TAGS:
+        return _external_traceback_fields(value, RecordKind.TRACEBACK_EXCEPTION)
+    if tag in _EXTERNAL_REPEAT_TAGS:
+        extra = value.keys() - _EXTERNAL_METADATA - {"chain_index", "frame_index", "count", "repeat_count"}
+        return None, {}, [_external_issue("unexpected_record_field")] if extra else []
+    return _external_request_fields(value)
 
 
 def _mapped_records_sha256(records: Sequence[ParsedCandidateRecord]) -> str:
@@ -1135,7 +675,7 @@ def _mapped_records_sha256(records: Sequence[ParsedCandidateRecord]) -> str:
             "source": record.source,
             "record": record.record,
             "kind": record.kind,
-            "fields": _thaw_value(record.fields),
+            "fields": thaw_json_value(record.fields),
         }
         for record in records
     ]
@@ -1157,14 +697,9 @@ def _external_mapped_result(
     rows: Sequence[tuple[int, int, Mapping[str, Any], int, str]],
     expected_positions: Sequence[tuple[int, int]] | None,
     issues: Sequence[IssueRef],
-    mapping_attempted: bool = True,
 ) -> ParsedExternalCandidate:
     all_issues = list(issues)
     records: list[ParsedCandidateRecord] = []
-    previous_position: tuple[int, int] | None = None
-    seen_positions: set[tuple[int, int]] = set()
-    duplicate_positions: set[tuple[int, int]] = set()
-    ordered = True
     for source, record_index, row, line_number, raw_line in rows:
         row_issues = _claim_issues(row, source=source, record=record_index, line=line_number)
         all_issues.extend(row_issues)
@@ -1183,20 +718,11 @@ def _external_mapped_result(
                 )
             )
             continue
-        position = (source, record_index)
-        if position in seen_positions:
-            duplicate_positions.add(position)
-            all_issues.append(_external_issue("duplicate_position", source=source, record=record_index, line=line_number))
-        if previous_position is not None and position < previous_position:
-            ordered = False
-            all_issues.append(_external_issue("unsorted_records", source=source, record=record_index, line=line_number))
-        seen_positions.add(position)
-        previous_position = position
         try:
             frozen_fields = _freeze_value(fields)
-        except _JsonSyntaxFailure:
-            return _review_unstructured(
-                "candidate_structure_budget_exceeded",
+        except ContractError as exc:
+            return _json_failure_result(
+                exc.code,
                 byte_length=len(raw_bytes),
                 raw_text=raw_text,
                 line=line_number,
@@ -1216,29 +742,8 @@ def _external_mapped_result(
         if not any(issue.code == "unsupported_candidate_format" for issue in all_issues):
             all_issues.append(_external_issue("unsupported_candidate_format"))
 
-    expected = tuple(expected_positions or ())
-    expected_set = set(expected)
-    positions = [record.position_key for record in records]
-    position_set = set(positions)
-    if expected_positions is not None:
-        missing = [position for position in expected if position not in position_set]
-        unexpected = [position for position in positions if position not in expected_set]
-        for source, record_index in missing:
-            all_issues.append(_external_issue("missing_source_record", source=source, record=record_index))
-        for source, record_index in unexpected:
-            all_issues.append(_external_issue("unexpected_source_record", source=source, record=record_index))
-        aligned = tuple(
-            position for position in expected
-            if position in position_set and position not in duplicate_positions
-        ) if ordered else ()
-        missing_positions = tuple(missing)
-        unexpected_positions = tuple(dict.fromkeys(unexpected))
-    else:
-        aligned = tuple(position for position in positions if position not in duplicate_positions) if ordered else ()
-        missing_positions = ()
-        unexpected_positions = ()
-
-    external_mapped = bool(records) and mapping_attempted
+    aligned, missing_positions, unexpected_positions = _align_records(records, expected_positions, all_issues)
+    external_mapped = bool(records)
     mapped_sha = _mapped_records_sha256(records) if external_mapped else None
     final_status = SectionStatus.REVIEW if all_issues else SectionStatus.PASS
     return ParsedExternalCandidate(
@@ -1254,7 +759,6 @@ def _external_mapped_result(
         issues=tuple(all_issues),
         reason_codes=_dedupe_codes(all_issues) if all_issues else ("candidate_aligned",),
         raw_text=raw_text,
-        raw_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         mapping_version=mapping_version if external_mapped else None,
         mapped_sha256=mapped_sha,
         external_mapped=external_mapped,
@@ -1267,20 +771,15 @@ def _external_rows_from_jsonl(
     expected_positions: Sequence[tuple[int, int]] | None,
 ) -> tuple[list[tuple[int, int, Mapping[str, Any], int, str]], list[IssueRef], str | None]:
     raw_objects: list[tuple[int, dict[str, Any], str]] = []
-    offset = 0
     for line_number, line_with_end in enumerate(text.splitlines(keepends=True), start=1):
         line = line_with_end.rstrip("\r\n")
         if not line.strip():
-            offset += len(line_with_end)
             continue
         try:
-            value = _strict_parse_json_line(line)
-        except _JsonSyntaxFailure as exc:
+            value = parse_json_object(line)
+        except ContractError as exc:
             return [], [], exc.code
-        if type(value) is not dict:
-            return [], [], "record_not_object"
         raw_objects.append((line_number, value, line))
-        offset += len(line_with_end)
 
     issues: list[IssueRef] = []
     if not raw_objects:
@@ -1396,12 +895,12 @@ def _external_rows_from_bundle(
 
 
 def _looks_like_native_declaration(text: str) -> bool:
-    if any(line.startswith(_DECLARED_HEADING_PREFIX) for line in text.splitlines()):
+    if text.startswith(_DECLARED_HEADING_PREFIX) or "\n" + _DECLARED_HEADING_PREFIX in text:
         return True
-    first = next((line for line in text.splitlines() if line.strip()), "")
+    first = text.lstrip().partition("\n")[0]
     try:
-        value = _strict_parse_json_line(first)
-    except _JsonSyntaxFailure:
+        value = strict_json_loads(first)
+    except ContractError:
         return bool(re.search(r'"format"\s*:\s*"traceveil-share-', first))
     return (
         type(value) is dict
@@ -1410,13 +909,72 @@ def _looks_like_native_declaration(text: str) -> bool:
     )
 
 
-def _result_with_metadata(
-    result: ParsedExternalCandidate,
-    *,
-    raw_sha256: str,
-    mapping_version: str | None = None,
-) -> ParsedExternalCandidate:
-    return replace(result, raw_sha256=raw_sha256, mapping_version=mapping_version)
+def _bundle_declarations(value: Mapping[str, Any]) -> tuple[list[str], bool]:
+    names = [value[key] for key in ("mapping_version", "format") if type(value.get(key)) is str]
+    external = [name for name in names if name.startswith(("external-bundle-", "external-jsonl-"))]
+    conflict = len(names) == 2 and names[0] != names[1]
+    return external, conflict or any(name not in _EXTERNAL_MAPPING_NAMES for name in external)
+
+
+def _parse_mapped_candidate(
+    raw_bytes: bytes, text: str, mapping: str, expected: Sequence[_Position] | None,
+) -> ParsedExternalCandidate | None:
+    """None means automatic detection found no supported external representation."""
+    def review(code: str = "unsupported_candidate_format") -> ParsedExternalCandidate:
+        return _review_unstructured(code, byte_length=len(raw_bytes), raw_text=text)
+
+    def error(code: str) -> ParsedExternalCandidate:
+        return _json_failure_result(code, byte_length=len(raw_bytes), raw_text=text)
+
+    invalid = object()
+    document = invalid
+    try:
+        document = strict_json_loads(text)
+    except ContractError as exc:
+        # A malformed declaration counts only at the start of the root object.
+        if mapping != "external-jsonl-v1":
+            marker = re.match(r'\s*\{\s*"(?:mapping_version|format)"\s*:\s*"(external-bundle-v\d+)"', text)
+            if marker and marker[1] != "external-bundle-v1":
+                return review("unsupported_version")
+            if marker or mapping == "external-bundle-v1":
+                return error(exc.code)
+            if not all(line.lstrip().startswith("{") for line in text.splitlines() if line.strip()):
+                return None
+
+    if type(document) is dict:
+        declarations, unsupported = _bundle_declarations(document)
+        bundle = any(name.startswith("external-bundle-") for name in declarations)
+        if mapping == "external-jsonl-v1":
+            if (bundle or type(document.get("sources")) is list) and len(text.strip().splitlines()) == 1:
+                return review()
+        elif unsupported:
+            return review("unsupported_version")
+        elif bundle:
+            if "mapping_version" in document and "format" in document and document["mapping_version"] != document["format"]:
+                return review("unsupported_version")
+            rows, issues = _external_rows_from_bundle(document, expected_positions=expected)
+            return _external_mapped_result(
+                raw_text=text, raw_bytes=raw_bytes, mapping_version="external-bundle-v1",
+                rows=rows, expected_positions=expected, issues=issues,
+            )
+        elif mapping == "auto" and "\n" in text.strip():
+            # A pretty-printed third-party object is one JSON document, not
+            # JSONL. Leave it for the native parser to classify as unstructured.
+            return None
+    elif document is not invalid and mapping == "auto":
+        return None
+    if mapping == "external-bundle-v1":
+        return review()
+    rows, issues, parse_error = _external_rows_from_jsonl(text, expected_positions=expected)
+    if parse_error is not None:
+        return error(parse_error)
+    result = _external_mapped_result(
+        raw_text=text, raw_bytes=raw_bytes, mapping_version="external-jsonl-v1",
+        rows=rows, expected_positions=expected, issues=issues,
+    )
+    if mapping == "auto" and type(document) is dict and not result.external_mapped:
+        return None
+    return result
 
 
 def parse_external_candidate(
@@ -1429,206 +987,23 @@ def parse_external_candidate(
     if type(external_mapping) is not str or external_mapping not in _EXTERNAL_MAPPING_NAMES:
         raise ContractError("unsupported_external_mapping")
     if type(raw_bytes) is not bytes:
-        return _parse_native_candidate(raw_bytes, expected_positions=expected_positions)
-    raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    if len(raw_bytes) > MAX_CANDIDATE_BYTES:
-        return replace(
-            _error_result("candidate_too_large", byte_length=len(raw_bytes)),
-            raw_sha256=raw_sha256,
-        )
+        return _error_result("invalid_candidate_bytes", byte_length=0)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    length = len(raw_bytes)
+    if length > MAX_CANDIDATE_BYTES:
+        return replace(_error_result("candidate_too_large", byte_length=length), raw_sha256=digest)
     try:
-        raw_text = raw_bytes.decode("utf-8")
+        text = raw_bytes.decode("utf-8")
     except UnicodeError:
-        return _result_with_metadata(
-            _parse_native_candidate(raw_bytes, expected_positions=expected_positions),
-            raw_sha256=raw_sha256,
-        )
+        return replace(_error_result("invalid_utf8", byte_length=length), raw_sha256=digest)
 
-    native_declared = _looks_like_native_declaration(raw_text)
-    if native_declared or external_mapping == "none":
-        native = _parse_native_candidate(raw_bytes, expected_positions=expected_positions)
-        native_mapping = None
-        if isinstance(native.header, Mapping):
-            fmt = native.header.get("format")
-            if fmt in SUPPORTED_SHARE_FORMATS:
-                native_mapping = fmt
-        return _result_with_metadata(native, raw_sha256=raw_sha256, mapping_version=native_mapping)
-
-    document: Any = None
-    document_error: str | None = None
-    try:
-        document = _strict_parse_json_line(raw_text)
-    except _JsonSyntaxFailure as exc:
-        document_error = exc.code
-
-    def unsupported_version_result() -> ParsedExternalCandidate:
-        issue = _external_issue("unsupported_version")
-        result = _review_unstructured(
-            "unsupported_version",
-            byte_length=len(raw_bytes),
-            raw_text=raw_text,
-        )
-        return replace(result, raw_sha256=raw_sha256, issues=(issue,), reason_codes=(issue.code,))
-
-    def bundle_declarations(value: Mapping[str, Any]) -> tuple[list[str], bool]:
-        declarations = [
-            value[key]
-            for key in ("mapping_version", "format")
-            if key in value and type(value[key]) is str
-        ]
-        external_declarations = [
-            item for item in declarations
-            if item.startswith(("external-bundle-", "external-jsonl-"))
-        ]
-        conflict = len(declarations) == 2 and declarations[0] != declarations[1]
-        unsupported = conflict or any(
-            item.startswith("external-bundle-") and item != "external-bundle-v1"
-            or item.startswith("external-jsonl-") and item != "external-jsonl-v1"
-            for item in external_declarations
-        )
-        return external_declarations, unsupported
-
-    def malformed_bundle_marker() -> str | None:
-        # With invalid JSON, only inspect a declaration at the document root's
-        # opening. Never search nested or later text for version-like keys.
-        match = re.match(
-            r'\s*\{\s*"(?:mapping_version|format)"\s*:\s*"(external-bundle-v\d+)"',
-            raw_text,
-        )
-        return match.group(1) if match is not None else None
-
-    if external_mapping == "external-jsonl-v1":
-        # An explicitly selected mapper is authoritative. A one-line bundle is
-        # an unsupported JSON object here, while a multi-line bundle fails the
-        # strict per-line JSONL parser below.
-        if document_error is None and type(document) is dict:
-            declarations, _unsupported = bundle_declarations(document)
-            nonempty_lines = [line for line in raw_text.splitlines() if line.strip()]
-            if len(nonempty_lines) == 1 and (
-                any(item.startswith("external-bundle-") for item in declarations)
-                or type(document.get("sources")) is list
-            ):
-                result = _review_unstructured(
-                    "unsupported_candidate_format",
-                    byte_length=len(raw_bytes),
-                    raw_text=raw_text,
-                )
-                return replace(result, raw_sha256=raw_sha256)
-        rows, issues, parse_error = _external_rows_from_jsonl(
-            raw_text,
-            expected_positions=expected_positions,
-        )
-        if parse_error is not None:
-            return replace(
-                _json_failure_result(parse_error, byte_length=len(raw_bytes), raw_text=raw_text),
-                raw_sha256=raw_sha256,
-            )
-        return _external_mapped_result(
-            raw_text=raw_text,
-            raw_bytes=raw_bytes,
-            mapping_version="external-jsonl-v1",
-            rows=rows,
-            expected_positions=expected_positions,
-            issues=issues,
-            mapping_attempted=True,
-        )
-
-    if document_error is not None and external_mapping in {"auto", "external-bundle-v1"}:
-        marker = malformed_bundle_marker()
-        if marker is not None:
-            if marker != "external-bundle-v1":
-                return unsupported_version_result()
-            return replace(
-                _json_failure_result(document_error, byte_length=len(raw_bytes), raw_text=raw_text),
-                raw_sha256=raw_sha256,
-            )
-
-    if type(document) is dict:
-        declarations, unsupported = bundle_declarations(document)
-        if unsupported:
-            return unsupported_version_result()
-        bundle_declared = any(item.startswith("external-bundle-") for item in declarations)
-        if external_mapping == "external-bundle-v1" or bundle_declared:
-            if "mapping_version" in document and "format" in document:
-                if document["mapping_version"] != document["format"]:
-                    return unsupported_version_result()
-            if not bundle_declared:
-                result = _review_unstructured("unsupported_candidate_format", byte_length=len(raw_bytes), raw_text=raw_text)
-                return replace(result, raw_sha256=raw_sha256)
-            if any(item != "external-bundle-v1" for item in declarations):
-                return unsupported_version_result()
-            if external_mapping not in {"auto", "external-bundle-v1"}:
-                result = _review_unstructured("unsupported_candidate_format", byte_length=len(raw_bytes), raw_text=raw_text)
-                return replace(result, raw_sha256=raw_sha256)
-            if "mapping_version" not in document and "format" not in document:
-                result = _review_unstructured("unsupported_candidate_format", byte_length=len(raw_bytes), raw_text=raw_text)
-                return replace(result, raw_sha256=raw_sha256)
-            if external_mapping == "external-bundle-v1" and not bundle_declared:
-                result = _review_unstructured("unsupported_candidate_format", byte_length=len(raw_bytes), raw_text=raw_text)
-                return replace(result, raw_sha256=raw_sha256)
-            if external_mapping == "external-jsonl-v1":
-                result = _review_unstructured("unsupported_candidate_format", byte_length=len(raw_bytes), raw_text=raw_text)
-                return replace(result, raw_sha256=raw_sha256)
-            rows, issues = _external_rows_from_bundle(document, expected_positions=expected_positions)
-            return _external_mapped_result(
-                raw_text=raw_text,
-                raw_bytes=raw_bytes,
-                mapping_version="external-bundle-v1",
-                rows=rows,
-                expected_positions=expected_positions,
-                issues=issues,
-                mapping_attempted=True,
-            )
-
-    if external_mapping == "external-bundle-v1":
-        if document_error is not None:
-            return replace(
-                _json_failure_result(document_error, byte_length=len(raw_bytes), raw_text=raw_text),
-                raw_sha256=raw_sha256,
-            )
-        result = _review_unstructured("unsupported_candidate_format", byte_length=len(raw_bytes), raw_text=raw_text)
-        return replace(result, raw_sha256=raw_sha256)
-
-    looks_like_jsonl = all(line.lstrip().startswith("{") for line in raw_text.splitlines() if line.strip())
-    if document_error is not None and looks_like_jsonl:
-        rows, issues, parse_error = _external_rows_from_jsonl(
-            raw_text,
-            expected_positions=expected_positions,
-        )
-        if parse_error is not None:
-            return replace(
-                _json_failure_result(parse_error, byte_length=len(raw_bytes), raw_text=raw_text),
-                raw_sha256=raw_sha256,
-            )
-        result = _external_mapped_result(
-            raw_text=raw_text,
-            raw_bytes=raw_bytes,
-            mapping_version="external-jsonl-v1",
-            rows=rows,
-            expected_positions=expected_positions,
-            issues=issues,
-            mapping_attempted=True,
-        )
-        return result
-
-    if type(document) is dict:
-        _declarations, unsupported = bundle_declarations(document)
-        if unsupported:
-            return unsupported_version_result()
-        # A single valid request/traceback object is a one-record external JSONL.
-        rows, issues, parse_error = _external_rows_from_jsonl(raw_text, expected_positions=expected_positions)
-        if parse_error is None:
-            result = _external_mapped_result(
-                raw_text=raw_text,
-                raw_bytes=raw_bytes,
-                mapping_version="external-jsonl-v1",
-                rows=rows,
-                expected_positions=expected_positions,
-                issues=issues,
-                mapping_attempted=True,
-            )
-            if result.external_mapped:
-                return result
-
-    native = _parse_native_candidate(raw_bytes, expected_positions=expected_positions)
-    return _result_with_metadata(native, raw_sha256=raw_sha256)
+    # A native declaration takes precedence. Never reinterpret a malformed share
+    # as an independent third-party result with a more permissive schema.
+    if external_mapping != "none" and not _looks_like_native_declaration(text):
+        mapped = _parse_mapped_candidate(raw_bytes, text, external_mapping, expected_positions)
+        if mapped is not None:
+            return replace(mapped, raw_sha256=digest)
+    native = _parse_native_candidate(text, length, expected_positions)
+    fmt = native.header.get("format") if native.header else None
+    version = fmt if type(fmt) is str and fmt in SUPPORTED_SHARE_FORMATS else None
+    return replace(native, raw_sha256=digest, mapping_version=version)

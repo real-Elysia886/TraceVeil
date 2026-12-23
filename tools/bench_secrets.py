@@ -21,9 +21,9 @@ import json
 import re
 from typing import Any, Sequence
 
-from .contracts import EnvelopeFormat, InputKind, Source
-from .ingest import paste_input, read_sources
-from .service import PrepareOutcome, prepare_candidate
+from traceveil.v2.contracts import EnvelopeFormat, InputKind, Source
+from traceveil.v2.ingest import paste_input, read_sources
+from traceveil.v2.service import PrepareOutcome, prepare_candidate
 
 MARKER_PREFIX = "SYNTH_INVALID_MARKER_"
 

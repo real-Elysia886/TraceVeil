@@ -5,12 +5,14 @@ from __future__ import annotations
 import builtins
 import json
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
 from traceveil.v2.adapter_traceback import parse_python_traceback
 from traceveil.v2.contracts import InputKind, SectionStatus
 from traceveil.v2.ingest import paste_input, read_sources
+from traceveil.v2.service import audit_candidate, prepare_candidate
 
 
 def _tb_source(text: str):
@@ -19,6 +21,65 @@ def _tb_source(text: str):
 
 
 class V20203AdapterTracebackTests(unittest.TestCase):
+    def test_numeric_errors_are_atomic_and_prevent_export(self):
+        header = "Traceback (most recent call last):\n"
+        frame = '  File "app.py", line 7, in run\n'
+        terminal = "ValueError: details\n"
+        clean = prepare_candidate([_tb_source(header + frame + terminal)])
+        self.assertIsNotNone(clean.snapshot)
+
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(sys.int_info.default_max_str_digits)
+        digits = "9" * (sys.int_info.default_max_str_digits + 1)
+        for invalid, error in (
+            (frame.replace("line 7", f"line {digits}"), "invalid_traceback_number"),
+            (f"  [Previous line repeated {digits} more times]\n", "invalid_traceback_number"),
+            (frame.replace("line 7", "line 0"), "invalid_field_value"),
+        ):
+            with self.subTest(kind=invalid[:10], error=error):
+                source = _tb_source(header + frame + invalid + terminal)
+                parsed = parse_python_traceback(source)
+                self.assertEqual(parsed.status, SectionStatus.ERROR)
+                self.assertEqual(parsed.reason_codes, (error,))
+                self.assertEqual((parsed.issues[0].source, parsed.issues[0].line), (1, 3))
+                self.assertEqual(parsed.records, ())
+                self.assertEqual(parsed.frames, ())
+                prepared = prepare_candidate([source])
+                self.assertIsNone(prepared.snapshot)
+                audited = audit_candidate([source], clean.snapshot.payload_bytes)
+                for outcome in (prepared, audited):
+                    self.assertEqual(outcome.exit_code, 2)
+                    self.assertIn(error, outcome.report.coverage.reason_codes)
+                    self.assertNotIn(digits, outcome.report.to_public_json())
+
+    def test_repeat_records_preserve_offsets_without_repeating_pending_code(self):
+        text = (
+            "Traceback (most recent call last):\r\n"
+            '  File "C:\\work\\app.py", line 7, in run\r\n'
+            "    run()\r\n"
+            "    ^^^^^\r\n"
+            "  [Previous line repeated 2 more times]\r\n"
+            "  [Previous line repeated 1 more times]\r\n"
+            "RecursionError:   details\r\n"
+        )
+        result = parse_python_traceback(_tb_source(text), allowed_basenames={"app.py"})
+        self.assertEqual(result.status, SectionStatus.PASS)
+        self.assertEqual([f.frame_index for f in result.frames], [1, 2, 3, 4])
+        self.assertEqual([r.location.line for r in result.records], [2, 5, 5, 6, 7])
+        self.assertEqual([s.location.line for s in result.pending_segments], [3, 7])
+        self.assertEqual([s.raw_text for s in result.pending_segments], ["run()", "details"])
+        self.assertEqual(result.records[0].public_fields["code"], "[REMOVED]")
+        for record in result.records[1:4]:
+            self.assertTrue(record.raw_fields["repeated"])
+            self.assertNotIn("code", record.public_fields)
+            self.assertEqual(record.public_fields["file"], "app.py")
+        for record in result.records:
+            span = record.location.span
+            self.assertEqual(text[span.start:span.end], record.raw_text)
+        for segment in result.pending_segments:
+            span = segment.location.span
+            self.assertEqual(text[span.start:span.end].strip(), segment.raw_text)
+
     def test_v2_02_03_chinese_dirs_spaced_filenames_nested_chains_and_zero_file_access(self):
         tb = (
             "Traceback (most recent call last):\n"

@@ -27,7 +27,7 @@ TraceVeil 的离线 504 演示比较四种结果：统一打码命中两条、�
 - `audit` 可独立审计候选；无法充分判断的第三方文本返回人工复核状态。
 - 保留旧版 `verify` / `transform` 与 Sysmon、Suricata 合成示例；支持合成基准、隔离 wheel 核查和 Windows 桌面构建。
 
-当前代码属于 V2 功能阶段，Python 包版本仍为 `0.1.0`。V22-01 至 V22-04 已集成并完成项目终验；正式发布证据仍未满足，当前候选不应称为正式安全发布。
+当前版本用于本地验证。正式发布所需的评测和审批尚未完成。
 
 ## 从源码开始
 
@@ -97,13 +97,15 @@ python -m traceveil audit --source traceback.txt --kind python-traceback --candi
 | --- | --- |
 | `demo [--json]` | 离线 504 关联错配演示 |
 | `scan [SOURCE] --kind KIND` | 扫描单个源；省略路径或用 `-` 从标准输入读取 |
-| `prepare --source PATH --kind KIND --format markdown|jsonl [--out NEW_FILE]` | 生成并核验候选；可选保存已核验字节 |
+| `prepare [--source PATH] --kind KIND [--format FORMAT] [--out NEW_FILE]` | 生成并核验候选，支持 `markdown`（默认）和 `jsonl` |
 | `audit --source PATH --kind KIND --candidate PATH [--profile PROFILE]` | 独立核验最终候选 |
 | `bench --suite dev` | 运行公开合成开发集 |
 | `verify BEFORE AFTER --schema SCHEMA` | 旧版 JSONL 字段契约与关联核验 |
 | `transform INPUT --schema SCHEMA --output NEW_FILE` | 旧版参考实体改名 |
 
-`--source` 可重复指定，`--kind` 可统一使用一个类型，或逐源指定。支持类型为 `request-jsonl`、`python-traceback`、`terminal-text`；审计 profile 包括 `request`、`traceback`、`terminal`、`mixed`、`demo_504`。运行 `python -m traceveil COMMAND --help` 查看完整参数。
+`prepare` 省略 `--source` 时读取标准输入。`audit` 要求至少一个 `--source` 和一个 `--candidate`，只有一个输入可使用 `-`。`--kind` 可为全部来源指定同一类型，也可按 `--source` 顺序逐一指定。可选 `request-jsonl`、`python-traceback`、`terminal-text` 或 `unknown`，也接受下划线拼写。
+
+`prepare` 和 `audit` 使用相同的本地查询参数。排查 HTTP 状态时，在两条命令中都加 `--status 502`（范围 100–599）。排查 Python 缺包时，用 `--allow-module requests` 明确授权可保留的模块名，可重复指定。两类查询互斥。第三方候选的映射选项见 `python -m traceveil audit --help`。
 
 | 退出码 | `scan` / `prepare` / `audit` 的含义 |
 | --- | --- |
@@ -112,9 +114,9 @@ python -m traceveil audit --source traceback.txt --kind python-traceback --candi
 | `2` | 参数、输入格式、资源上限、I/O 或内部处理错误 |
 | `3` | 证据不足、类型未知或覆盖不完整，需要人工复核 |
 
-CI 或自动分享流程只应接受 `0`。旧版 `verify` 使用 `0`（PASS）、`1`（FAIL）、`2`（错误）；`transform` 成功写入时返回 `0`，参数、输入或 I/O 错误按 CLI 错误路径返回 `2`。`bench` 命令成功执行的退出码不代表每个实验组都合格，应读取其结果指标。
+自动分享前应确认 `prepare` 或 `audit` 返回 `0`。旧版 `verify` 使用 `0`（PASS）、`1`（FAIL）、`2`（错误）。`transform` 成功写入时返回 `0`，参数、输入或 I/O 错误返回 `2`。
 
-`bench --suite dev` 运行公开合成开发集。`--suite release` 需要显式批准的 release manifest 和历史目录，并受正式评测门禁约束。当前 `--help` 将 `--history-dir` 标为可选，但 release 实现会拒绝缺少该目录的调用。`bench` 进程退出码 `0` 表示运行器完成，不代表每个实验组通过，必须读取输出的分组状态和指标。
+`bench` 默认运行合成开发集 `dev`，另有 `validation` 验证集。`--suite release` 要求提供经批准的 `--release-manifest` 和 `--history-dir`。退出码 `0` 仅表示基准运行完成，各组是否达标需查看结果指标。
 
 分享格式包括 `traceveil-share-v1` 与 `traceveil-share-v2`。报告生产者根据是否包含 query summary 输出 `traceveil-v2-report-v1` 或 `traceveil-v2-report-v2`。审计报告分区状态包括 `pass`、`fail`、`review`、`na`、`error`，总退出码按错误、失败、待复核、通过的顺序计算。
 
@@ -128,6 +130,7 @@ docs/v2.2/           V2.2 计划、规则、测试与交接文档
 examples/            合成输入与集成示例
 schemas/             旧版 JSONL 契约 schema
 scripts/             本地验证、构建和实验工具
+tools/               仓库维护与验收代码，不随 wheel 安装
 src/traceveil/       CLI 与 Python 包源码
 tests/               unittest 回归与契约测试
 ```
@@ -154,25 +157,29 @@ V2 主数据流为 `ingest` → `adapter_*` → `project` / `policy` → `render
 | `verify_traceback.py` | 核对 traceback 帧顺序、重复次数、路径身份和异常链。 |
 | `scan_service.py` | 组合现有适配器与检测器执行只读扫描。 |
 | `service.py` | 编排 `prepare` / `audit`，管理已验证快照和修订失效。 |
-| `reporting.py`, `report_contract.py` | 汇总隐私、线索与覆盖结果；提供轻量报告结构校验。 |
+| `reporting.py`, `report_contract.py`, `report_extensions.py` | 汇总分项结论，校验外部报告及扩展字段。 |
+| `disclosure.py` | 按请求关联选择 HTTP 查询所需的最少字段，并从原始来源核对结果。 |
 | `safe_io.py` | 对已验证字节执行独占新建写入。 |
 | `case504_query.py`, `demo_sample.py`, `demo.py` | 建立合成 504 查询对照、生成固定演示候选并核对离线演示结果。 |
-| `desktop_proto.py`, `desktop_app.py`, `desktop_bundle.py` | 提供可测试桌面原型、Tk 应用控制器和 Windows 构建/冒烟工具。 |
+| `desktop_proto.py`, `desktop_app.py`, `desktop_bundle.py` | 提供桌面适配器、控制器、Tk 界面和窗口冒烟检查。 |
 | `bench_spec.py` | 定义合成基准真值清单、分组与隔离规则。 |
 | `bench_families_core.py`, `bench_families_extra.py` | 生成请求、traceback、终端与证据不足合成样例。 |
-| `bench_secrets.py` | 生成扩展的合成凭据回归样例。 |
 | `bench_baselines.py`, `bench_pair_cd.py` | 计算独立基线及候选成对对照。 |
 | `bench_eval_e.py`, `bench_runner.py` | 评估 Group E 并汇总 A–E 基准结果。 |
 | `third_party_adapter.py` | 对第三方候选执行离线适配和独立评分。 |
 | `perf_bench.py` | 测量代表性合成工作负载与性能分段。 |
 | `provenance_sig.py` | 验证带领域分离的 Ed25519 发布证据签名；当前有未解决的 identity-point 信任锚风险。 |
 | `release_bench.py`, `release_gate.py` | 执行受授权清单约束的正式基准，并汇总发布证据门禁。 |
-| `package_audit.py`, `wheel_check.py` | 在隔离临时环境构建、检查、重建并安装 wheel。 |
-| `manifest.py`, `coldstart.py` | 定义公开文件白名单并在干净临时副本中复现启动链。 |
-| `offline_audit.py`, `final_acceptance.py` | 执行离线集成审计与干净副本验收流程。 |
-| `adoption_kit.py`, `contest_checklist.py` | 聚合匿名化采用观察并检查本地申报门槛。 |
-| `contribution_ledger.py`, `repro_catalog.py` | 汇总匿名贡献记录、复现条目和本地材料草案。 |
-| `defense_rehearsal.py`, `preflight_check.py` | 执行离线演示排练与只读提交前检查。 |
+
+### 仓库维护工具
+
+`tools/` 保存只在源码仓库中使用的 wheel 检查、离线审计、项目验收、竞赛清单、贡献台账和复现材料工具。它们不进入用户安装的 Python 包。公开 `traceveil` CLI 与 `traceveil bench` 所需模块仍位于 `src/traceveil/`。
+其中 `tools/manifest.py`、`tools/coldstart.py` 和 `tools/bench_secrets.py` 分别负责公开文件清单、干净副本冷启动复现和扩展合成凭据样例。
+
+```bash
+python -m tools.package_audit .
+python -m tools.final_acceptance
+```
 
 ## 桌面原型
 
@@ -191,7 +198,7 @@ python scripts/build_windows_desktop.py --check
 python scripts/build_windows_desktop.py --smoke
 ```
 
-独立 EXE 构建需要额外准备 PyInstaller；构建工具缺失时支持隔离 wheel / venv 启动器路径。产物须写入仓库外目录；当前没有已签名的正式安装包。参见[Windows 桌面打包说明](docs/v2/windows-desktop-packaging.zh-CN.md)。
+独立 EXE 使用 PyInstaller 的 `onedir` 模式，需要保留同目录的配套文件。也可使用隔离 wheel / venv 启动器。`--smoke` 默认清理临时产物。若要保留产物，请使用 `--build --out-dir` 并指定仓库外的新目录或空目录。参见[Windows 桌面打包说明](docs/v2/windows-desktop-packaging.zh-CN.md)。
 
 ## 兼容旧版安全日志核验
 
@@ -207,27 +214,21 @@ python -m traceveil verify examples/suricata.before.jsonl examples/suricata.vali
 
 ## 验证与 GitHub Actions
 
-在上述源码环境中运行：
+完成源码环境设置后，运行 `python scripts/ci_local.py` 可检查兼容性测试、离线演示、合成开发集和 `prepare` → `audit` 工作流。开发集检查覆盖样本数量、成对候选的误拦和漏放、支持案例完成率、残留率、查询精确匹配率以及证据不足时的复核结果。
 
-```bash
-python scripts/v2_tasks.py check
-python scripts/ci_local.py
-python -m unittest discover -s tests -q
-python scripts/test_v21_tasks.py -q
-python -m traceveil.v2.coldstart .
-python -m traceveil.v2.final_acceptance
-python -m traceveil bench --suite dev
-```
-
-全量回归包含隔离打包与安装检查，需要预先准备构建工具：
+如需在本机复现 CI 的完整回归，请先准备隔离打包与安装检查所需的构建工具。
 
 ```bash
 python -m pip install "setuptools>=77.0.3" wheel build
+python scripts/v2_tasks.py check
+python scripts/ci_local.py --full --summary-out ci-summary.json
 ```
+
+`--full` 会执行一次完整的 `unittest` 发现。单独运行测试可用 `python -m unittest discover -s tests -q`。`python -m tools.coldstart .` 可在干净的临时副本中复现启动和兼容性检查。
 
 [GitHub Actions](https://github.com/real-Elysia886/TraceVeil/actions/workflows/ci.yml) 在 push、pull request 和手动触发时执行 **Ubuntu / Windows × Python 3.11 / 3.13** 四组任务，运行全量测试、任务图检查和本地等价合成冒烟，归档每组摘要。工作流使用只读仓库权限。依赖准备需要网络，项目测试和演示处理合成数据。
 
-2026-12-22 记录的 Windows 11 / Python 3.13.2 V2.2 集成结果为 726/726 测试通过、`ci_local` 5/5、V2.1 任务检查 7/7。该记录是本机结果；远端矩阵的实际结果以 Actions 运行记录为准。CI 的 Windows 测试不等同于用户桌面环境中的签名安装包验证。
+`ci-summary.json` 记录本次运行的实际平台和 Python 版本，并单列测试通过、失败、错误和跳过次数。只有 Actions 环境与矩阵配置相符且完整回归通过时，该任务才会在摘要中标记为已验证。其他任务的结果请查阅各自的 Actions 运行记录。
 
 ## 当前边界
 
@@ -235,10 +236,9 @@ python -m pip install "setuptools>=77.0.3" wheel build
 - V2 最多 5 个输入源，合计 2 MiB，每行 1 MiB，候选最多 8 MiB。旧版 `verify` 限制独立，见源码中的 CLI 常量。
 - 请求 JSONL 默认识别 `request_id` / `req`、`status`、`event`、`line`；任意 JSONL 或终端文本不保证具备同等排障语义覆盖。
 - `PASS` 仅覆盖已实现检测与明确输入的证据，不能证明通用匿名性、抗重识别、任意编码敏感信息清除或故障语义完全等价。
-- 已复现的边界：短请求 ID 在自由文本问题描述中可能漏检；折叠 traceback 超过 500 帧会进入人工复核且不生成快照。请人工检查这两类输入；详见[只读审查记录](docs/v2/github-review-2026-12-16.zh-CN.md)。
-- 锁定合成样例的 Windows 11 / Python 3.13.2 隔离子进程实测 P95 为 7,651.263 ms，高于 2,000 ms 预算；这是该环境和样例的记录，不是所有机器的性能承诺。
-- V22-04 集成终验已通过，但正式发布证据仍 blocked：缺少负责人批准的真实 Ed25519 公钥，且 R2-02 性能 P95 超预算；V22-05 与 V22-06 尚未启动。`--suite release` 保持锁定，需要负责人批准的 manifest；开发集不能代替正式冻结评测。
-- 2026-12-22 只读安全复核确认，Ed25519 验签对 identity-point 可信公钥存在未解决的伪造签名风险；完成独立修复和负向测试前，不应依赖 V2.2 provenance signature 作为安全保证。复核还发现 Group E 证据与候选最终字节绑定不足、报告 v1/v2 校验器不一致，这些问题没有在本次上传改动中修复。
+- 短请求 ID 的识别依赖字段和上下文。请人工检查自由文本中的短数字，尤其是与状态码、行号相同的值。Traceback 的单个折叠标记声明重复超过 500 次时，`prepare` 返回待复核且不生成快照。
+- 性能协议要求在固定约 1 MiB 的样本上完成至少 30 次有效的隔离分段测量，P95 预算为 2,000 ms，峰值内存预算为 200 MiB。分段测量仅在解析和投影之间传递记录，核验会独立重读原文。分段使用 `client.py` 文件名白名单，端到端 `prepare` 使用默认策略，耗时还包括进程启动和文件写入。两种计时分开报告。
+- 正式发布仍需经批准的清单、可信公钥和冻结评测证据。既有安全复核记录的签名信任锚与 Group E 证据绑定问题仍需单独复核。请勿仅凭合成开发集或本地签名报告作出发布决定。
 - macOS 与非 Windows 桌面仍需独立实测。远端 GitHub Actions 只有推送后才能观察结果。
 
 ## 集成与贡献

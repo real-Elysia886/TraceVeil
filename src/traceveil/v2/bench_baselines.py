@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import random
 from typing import Mapping, Sequence
 
-from .bench_spec import BenchSpecError, GroundTruthCase, GroundTruthSpan
+from .bench_spec import BenchSpecError, GroundTruthCase
 
 REMOVE_CATEGORIES: frozenset[str] = frozenset(
     {

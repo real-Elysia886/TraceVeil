@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import json
 from contextlib import redirect_stdout
 from io import StringIO
@@ -160,7 +159,6 @@ class V210403VerifyPerfTests(unittest.TestCase):
         self.assertNotEqual(prepared.exit_code, 0)
 
     def test_privacy_catches_escaped_residual_after_unclosed_quote(self):
-        source_text = '{"request_id":"demo_user","status":504}\n'
         sources = _sources([{"request_id": "demo_user", "status": 504}], [])[:1]
         raw = b'Warning: stray " quote before payload {"extra":"\\u0064emo_user","tok":"\\u0067hp_abcdefghijklmnopqrstuvwxyz1234567890"}\n'
         parsed = parse_external_candidate(raw, expected_positions={(1, 1)})

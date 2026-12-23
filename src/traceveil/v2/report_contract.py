@@ -1,68 +1,34 @@
-"""Standalone validator and frozen examples for ``traceveil-v2-report-v1`` (V2-05-01).
+"""Validate public report JSON using the same field rules as the immutable models.
 
-Pure Python standard library only so CLI, service, and third-party callers can
-validate V2 reports with the exact same lightweight validator without importing
-TraceVeil internals.
+Validation only inspects the document. It never invokes candidate generation,
+verification, or the service layer.
 """
 
 from __future__ import annotations
 
 from importlib.resources import files
 import json
-import re
 from typing import Any
 
-REPORT_FORMAT_V1 = "traceveil-v2-report-v1"
-REPORT_FORMAT_V2 = "traceveil-v2-report-v2"
-SUPPORTED_REPORT_VERSIONS: frozenset[int] = frozenset({1, 2})
-LEGACY_FORMAT_V1 = "traceveil-audit-v1"
+from . import contracts
+from .report_extensions import ExtensionValidationError, RAW_PATH_RE, SAFE_VALUE_RE, validate_report_extensions
 
-ALLOWED_MODES: frozenset[str] = frozenset({"scan", "prepare", "audit"})
-ALLOWED_PROFILES: frozenset[str] = frozenset({"request", "traceback", "terminal", "mixed", "demo_504"})
-ALLOWED_SECTION_NAMES: tuple[str, ...] = ("privacy", "utility", "coverage")
-ALLOWED_SECTION_STATUSES: frozenset[str] = frozenset({"pass", "fail", "review", "error", "na"})
-ALLOWED_SEVERITIES: frozenset[str] = frozenset({"info", "review", "fail", "error"})
+REPORT_FORMAT_V1 = contracts.REPORT_FORMAT
+REPORT_FORMAT_V2 = contracts.REPORT_FORMAT_V2
+SUPPORTED_REPORT_VERSIONS = frozenset({1, 2})
+LEGACY_FORMAT_V1 = contracts.LEGACY_AUDIT_FORMAT
 
-REQUIRED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
-    {
-        "format",
-        "version",
-        "mode",
-        "profile",
-        "exit_code",
-        "sections",
-        "metrics",
-        "issue_count",
-        "limited",
-        "issues",
-        "synthetic_demo",
-    }
-)
-OPTIONAL_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"extensions"})
-
-REQUIRED_SECTION_KEYS: frozenset[str] = frozenset(
-    {"name", "status", "reason_codes", "checked_count", "issue_count"}
-)
-REQUIRED_METRIC_KEYS: frozenset[str] = frozenset(
-    {
-        "source_count",
-        "parsed_records",
-        "effective_entities",
-        "comparable_links",
-        "uncovered_segments",
-        "applicable_queries",
-    }
-)
-ALLOWED_ISSUE_KEYS: frozenset[str] = frozenset(
-    {"code", "section", "severity", "source", "record", "line", "span", "category", "rule_id"}
-)
-REQUIRED_ISSUE_KEYS: frozenset[str] = frozenset({"code", "section", "severity"})
-
-_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,79}$")
-_EXT_KEY_RE = re.compile(r"^x_[a-z0-9][a-z0-9_]{0,61}$")
-_RAW_PATH_RE = re.compile(
-    r"(?:/(?:home|Users|var|etc|tmp|opt|root)/|[A-Za-z]:[/\\]|\\\\[^\\\s]+\\|file://)"
-)
+ALLOWED_MODES = contracts.PUBLIC_REPORT_MODES
+ALLOWED_PROFILES = contracts.SUPPORTED_PROFILES
+ALLOWED_SECTION_NAMES = contracts.REPORT_SECTION_NAMES
+ALLOWED_SECTION_STATUSES = frozenset(status.value for status in contracts.SectionStatus)
+ALLOWED_SEVERITIES = contracts.ALLOWED_SEVERITIES
+REQUIRED_TOP_LEVEL_KEYS = contracts.REQUIRED_REPORT_KEYS
+OPTIONAL_TOP_LEVEL_KEYS = contracts.OPTIONAL_REPORT_KEYS
+REQUIRED_SECTION_KEYS = contracts.REQUIRED_SECTION_KEYS
+REQUIRED_METRIC_KEYS = contracts.REQUIRED_METRIC_KEYS
+REQUIRED_ISSUE_KEYS = contracts.REQUIRED_ISSUE_KEYS
+ALLOWED_ISSUE_KEYS = REQUIRED_ISSUE_KEYS | contracts.OPTIONAL_ISSUE_KEYS
 
 
 class ReportContractError(ValueError):
@@ -79,197 +45,121 @@ def _require_nonneg_int(val: Any, code: str) -> int:
     return val
 
 
-def _require_pos_int(val: Any, code: str) -> int:
-    if type(val) is not int or val < 1:
-        raise ReportContractError(code)
-    return val
-
-
-def _require_safe_code_string(val: Any, code: str) -> str:
-    if type(val) is not str or not _CODE_RE.fullmatch(val):
-        raise ReportContractError(code)
-    return val
-
-
-def _reject_path_like(val: str) -> None:
-    if _RAW_PATH_RE.search(val):
+def _reject_path_like(value: Any) -> None:
+    if type(value) is str and RAW_PATH_RE.search(value):
         raise ReportContractError("raw_path_forbidden")
 
 
-def _compute_expected_exit(sections: dict[str, dict[str, Any]], metrics: dict[str, int]) -> int:
-    statuses = [sections[name]["status"] for name in ALLOWED_SECTION_NAMES]
-    if "error" in statuses:
-        return 2
-    if "fail" in statuses:
-        return 1
-    if "review" in statuses or all(st == "na" for st in statuses):
-        return 3
-    if (
-        metrics["uncovered_segments"] > 0
-        or metrics["source_count"] == 0
-        or metrics["parsed_records"] == 0
-    ):
-        return 3
-    return 0
-
-
-def validate_v2_report(document: Any) -> dict[str, Any]:
-    """Validate a ``traceveil-v2-report-v1`` JSON object; raises ``ReportContractError`` on failure."""
-    if type(document) is not dict:
-        raise ReportContractError("report_not_object")
-
-    keys = set(document)
-    if REQUIRED_TOP_LEVEL_KEYS - keys:
+def _validate_header(document: dict[str, Any]) -> None:
+    if REQUIRED_TOP_LEVEL_KEYS - document.keys():
         raise ReportContractError("missing_required_key")
-
-    report_format = document["format"]
-    if report_format not in {REPORT_FORMAT_V1, REPORT_FORMAT_V2}:
-        raise ReportContractError("unsupported_format")
-    version = document["version"]
-    expected_version = 2 if report_format == REPORT_FORMAT_V2 else 1
-    if type(version) is not int or type(version) is bool or version != expected_version:
-        raise ReportContractError("unsupported_version")
-    is_report_v2 = report_format == REPORT_FORMAT_V2
-    allowed_top_level = REQUIRED_TOP_LEVEL_KEYS | OPTIONAL_TOP_LEVEL_KEYS
-    if is_report_v2:
-        allowed_top_level = allowed_top_level | {"query_summary"}
-    if keys - allowed_top_level:
+    contracts.validate_version("report", document["format"], document["version"])
+    allowed = REQUIRED_TOP_LEVEL_KEYS | OPTIONAL_TOP_LEVEL_KEYS
+    if document["format"] == REPORT_FORMAT_V2:
+        if "query_summary" not in document:
+            raise ReportContractError("missing_required_key")
+        allowed = allowed | {"query_summary"}
+    if document.keys() - allowed:
         raise ReportContractError("unexpected_top_level_key")
-    if is_report_v2 and "query_summary" not in document:
-        raise ReportContractError("missing_required_key")
-    if not is_report_v2 and "query_summary" in document:
-        raise ReportContractError("unexpected_top_level_key")
-
     if type(document["mode"]) is not str or document["mode"] not in ALLOWED_MODES:
         raise ReportContractError("invalid_mode")
     if type(document["profile"]) is not str or document["profile"] not in ALLOWED_PROFILES:
         raise ReportContractError("invalid_profile")
-
-    exit_code = document["exit_code"]
-    if type(exit_code) is not int or exit_code not in (0, 1, 2, 3):
+    if type(document["exit_code"]) is not int or document["exit_code"] not in (0, 1, 2, 3):
         raise ReportContractError("invalid_exit_code")
     if type(document["synthetic_demo"]) is not bool:
         raise ReportContractError("invalid_synthetic_demo_flag")
 
-    # Validate sections.
-    raw_sections = document["sections"]
-    if type(raw_sections) is not dict or set(raw_sections) != set(ALLOWED_SECTION_NAMES):
+
+def _section_status(section: Any, name: str) -> contracts.SectionStatus:
+    try:
+        return contracts.SectionResult.from_dict(section, expected_name=name).status
+    except contracts.ContractError as exc:
+        if exc.code in {"invalid_reason_code", "invalid_unicode"}:
+            for reason in section["reason_codes"]:
+                _reject_path_like(reason)
+        code = {
+            "invalid_section_result": "invalid_section_shape",
+            "missing_required_field": "invalid_section_shape",
+            "unexpected_field": "invalid_section_shape",
+            "invalid_section_name": "section_name_mismatch",
+            "invalid_count": "invalid_section_count",
+            "invalid_unicode": "invalid_reason_code",
+        }.get(exc.code, exc.code)
+        raise ReportContractError(code) from None
+
+
+def _validate_exit_code(document: dict[str, Any]) -> None:
+    sections = document["sections"]
+    if type(sections) is not dict or sections.keys() != contracts.ALLOWED_SECTIONS:
         raise ReportContractError("invalid_sections")
-    for sec_name in ALLOWED_SECTION_NAMES:
-        sec = raw_sections[sec_name]
-        if type(sec) is not dict or set(sec) != REQUIRED_SECTION_KEYS:
-            raise ReportContractError("invalid_section_shape")
-        if sec["name"] != sec_name:
-            raise ReportContractError("section_name_mismatch")
-        if type(sec["status"]) is not str or sec["status"] not in ALLOWED_SECTION_STATUSES:
-            raise ReportContractError("invalid_section_status")
-        rcodes = sec["reason_codes"]
-        if type(rcodes) is not list:
-            raise ReportContractError("invalid_reason_codes")
-        for rc in rcodes:
-            if type(rc) is str:
-                _reject_path_like(rc)
-            _require_safe_code_string(rc, "invalid_reason_code")
-        _require_nonneg_int(sec["checked_count"], "invalid_section_count")
-        _require_nonneg_int(sec["issue_count"], "invalid_section_count")
-
-    # Validate metrics.
-    raw_metrics = document["metrics"]
-    if type(raw_metrics) is not dict or set(raw_metrics) != REQUIRED_METRIC_KEYS:
-        raise ReportContractError("invalid_metrics")
-    for mk in REQUIRED_METRIC_KEYS:
-        _require_nonneg_int(raw_metrics[mk], "invalid_metric_value")
-
-    # Validate exit code consistency with section statuses and coverage invariants.
-    expected_exit = _compute_expected_exit(raw_sections, raw_metrics)
-    if exit_code != expected_exit:
+    statuses = [_section_status(sections[name], name) for name in ALLOWED_SECTION_NAMES]
+    try:
+        metrics = contracts.CoverageMetrics.from_dict(document["metrics"])
+    except contracts.ContractError as exc:
+        code = "invalid_metric_value" if exc.code == "invalid_count" else "invalid_metrics"
+        raise ReportContractError(code) from None
+    if document["exit_code"] != contracts.compute_exit_code(*statuses, metrics=metrics):
         raise ReportContractError("inconsistent_exit_code")
 
-    # Validate issues and truncation counts.
+
+def _validate_issue(issue: Any) -> None:
+    if type(issue) is not dict:
+        raise ReportContractError("invalid_issue_item")
+    # External reports use the three visible sections and lowercase rule IDs.
+    if "section" in issue and issue["section"] not in ALLOWED_SECTION_NAMES:
+        raise ReportContractError("invalid_issue_section")
+    rule_id = issue.get("rule_id")
+    if type(rule_id) is str and not SAFE_VALUE_RE.fullmatch(rule_id):
+        _reject_path_like(rule_id)
+        raise ReportContractError("invalid_issue_metadata")
+    try:
+        contracts.IssueRef.from_dict(issue)
+    except contracts.ContractError as exc:
+        for key in ("code", "category", "rule_id"):
+            _reject_path_like(issue.get(key))
+        code = {
+            "missing_required_field": "invalid_issue_keys",
+            "unexpected_field": "invalid_issue_keys",
+            "invalid_position": "invalid_issue_coord",
+            "invalid_span": "invalid_issue_span",
+            "invalid_finding_category": "invalid_issue_metadata",
+            "invalid_rule_id": "invalid_issue_metadata",
+            "invalid_unicode": "invalid_issue_code",
+        }.get(exc.code, exc.code)
+        raise ReportContractError(code) from None
+
+
+def _validate_issues(document: dict[str, Any]) -> None:
     issue_count = _require_nonneg_int(document["issue_count"], "invalid_issue_count")
     limited = document["limited"]
     if type(limited) is not bool:
         raise ReportContractError("invalid_limited_flag")
-    raw_issues = document["issues"]
-    if type(raw_issues) is not list:
+    issues = document["issues"]
+    if type(issues) is not list:
         raise ReportContractError("invalid_issues_list")
-    if issue_count < len(raw_issues):
+    if issue_count < len(issues):
         raise ReportContractError("inconsistent_issue_count")
-    if limited != (issue_count > len(raw_issues)):
+    if limited != (issue_count > len(issues)):
         raise ReportContractError("inconsistent_limited_flag")
+    for issue in issues:
+        _validate_issue(issue)
 
-    for iss in raw_issues:
-        if type(iss) is not dict:
-            raise ReportContractError("invalid_issue_item")
-        ikeys = set(iss)
-        if REQUIRED_ISSUE_KEYS - ikeys or ikeys - ALLOWED_ISSUE_KEYS:
-            raise ReportContractError("invalid_issue_keys")
-        if type(iss["code"]) is str:
-            _reject_path_like(iss["code"])
-        _require_safe_code_string(iss["code"], "invalid_issue_code")
-        if type(iss["section"]) is not str or iss["section"] not in ALLOWED_SECTION_NAMES:
-            raise ReportContractError("invalid_issue_section")
-        if type(iss["severity"]) is not str or iss["severity"] not in ALLOWED_SEVERITIES:
-            raise ReportContractError("invalid_issue_severity")
-        for opt_int_key in ("source", "record", "line"):
-            if opt_int_key in iss and iss[opt_int_key] is not None:
-                _require_pos_int(iss[opt_int_key], "invalid_issue_coord")
-        if "span" in iss and iss["span"] is not None:
-            sp = iss["span"]
-            if type(sp) is not dict or set(sp) != {"start", "end"}:
-                raise ReportContractError("invalid_issue_span")
-            s = _require_nonneg_int(sp["start"], "invalid_issue_span")
-            e = _require_nonneg_int(sp["end"], "invalid_issue_span")
-            if e <= s:
-                raise ReportContractError("invalid_issue_span")
-        for opt_code_key in ("category", "rule_id"):
-            if opt_code_key in iss and iss[opt_code_key] is not None:
-                if type(iss[opt_code_key]) is str:
-                    _reject_path_like(iss[opt_code_key])
-                _require_safe_code_string(iss[opt_code_key], "invalid_issue_metadata")
 
-    # Validate optional extensions namespace: strictly x_-prefixed keys with safe values only.
-    if "extensions" in document:
-        ext = document["extensions"]
-        if type(ext) is not dict:
-            raise ReportContractError("invalid_extensions")
-        for ek, ev in ext.items():
-            if type(ek) is not str or not _EXT_KEY_RE.fullmatch(ek):
-                raise ReportContractError("invalid_extension_key")
-            if ek in REQUIRED_TOP_LEVEL_KEYS:
-                raise ReportContractError("extension_overrides_core")
-            if type(ev) is str:
-                _reject_path_like(ev)
-                if not _CODE_RE.fullmatch(ev):
-                    raise ReportContractError("unsafe_extension_value")
-            elif type(ev) not in (int, bool):
-                raise ReportContractError("invalid_extension_value")
-
-    if is_report_v2:
-        summary = document.get("query_summary")
-        if type(summary) is not dict:
-            raise ReportContractError("invalid_query_summary")
-        kind = summary.get("kind")
-        allowed_counts = {"matched_count", "missing_match_count", "extra_match_count"}
-        if kind == "default":
-            if set(summary) != {"kind"}:
-                raise ReportContractError("invalid_query_summary")
-        elif kind == "http_status":
-            if set(summary) not in ({"kind", "status"}, {"kind", "status", *allowed_counts}):
-                raise ReportContractError("invalid_query_summary")
-            if type(summary.get("status")) is not int or type(summary.get("status")) is bool or not 100 <= summary["status"] <= 599:
-                raise ReportContractError("invalid_query_summary")
-        elif kind == "missing_module":
-            if set(summary) not in ({"kind", "allowed_module_count"}, {"kind", "allowed_module_count", *allowed_counts}):
-                raise ReportContractError("invalid_query_summary")
-            if type(summary.get("allowed_module_count")) is not int or type(summary.get("allowed_module_count")) is bool or summary["allowed_module_count"] < 0:
-                raise ReportContractError("invalid_query_summary")
-        else:
-            raise ReportContractError("invalid_query_summary")
-        for key in allowed_counts & set(summary):
-            if type(summary[key]) is not int or type(summary[key]) is bool or summary[key] < 0:
-                raise ReportContractError("invalid_query_summary")
-
+def validate_v2_report(document: Any) -> dict[str, Any]:
+    """Validate either public report version and return the original JSON object."""
+    if type(document) is not dict:
+        raise ReportContractError("report_not_object")
+    try:
+        _validate_header(document)
+        _validate_exit_code(document)
+        _validate_issues(document)
+        if "extensions" in document:
+            validate_report_extensions(document["extensions"])
+        if "query_summary" in document:
+            contracts.validate_query_summary(document["query_summary"])
+    except (contracts.ContractError, ExtensionValidationError) as exc:
+        raise ReportContractError(exc.code) from None
     return document
 
 

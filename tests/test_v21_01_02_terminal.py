@@ -10,14 +10,12 @@ import sys
 import tempfile
 import unittest
 
-from traceveil.v2.adapter_terminal import parse_terminal_source
 from traceveil.v2.contracts import (
     EnvelopeFormat,
     FindingCategory,
     InputKind,
     Location,
     PolicyAction,
-    SectionStatus,
     TextSpan,
 )
 from traceveil.v2.ingest import paste_input, read_sources

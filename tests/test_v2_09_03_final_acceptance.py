@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from traceveil.v2.final_acceptance import (
+from tools.final_acceptance import (
     ACCEPTANCE_FORMAT,
     run_final_acceptance,
     stage_clean_acceptance_copy,
@@ -59,9 +61,12 @@ class V20903FinalAcceptanceTests(unittest.TestCase):
             self.assertFalse(report["safety_guards"]["auto_publish_triggered"])
             self.assertFalse(report["safety_guards"]["auto_git_commit_triggered"])
             self.assertFalse(report["safety_guards"]["auto_upload_triggered"])
+            self.assertTrue(report["safety_guards"]["zero_known_serious_false_pass"])
+            self.assertTrue(report["verified_platforms"])
             self.assertTrue(report["unverified_platforms"])
             self.assertTrue(report["known_remaining_risks"])
             self.assertTrue(report["evidence_gaps_and_owner_items"])
+            self.assertIn("python -m tools.package_audit .", report["reproducible_commands"])
 
     def test_v2_09_03_missing_required_artifact_fails_acceptance(self) -> None:
         with tempfile.TemporaryDirectory(prefix="traceveil-v2-09-03-missing-") as tmp_raw:
@@ -76,9 +81,73 @@ class V20903FinalAcceptanceTests(unittest.TestCase):
                 run_in_clean_copy=False,
             )
             self.assertFalse(report["ok"])
+            self.assertEqual(report["verified_platforms"], [])
+            self.assertFalse(report["safety_guards"]["zero_known_serious_false_pass"])
+            self.assertEqual(list(report["checks"]), ["required_artifacts"])
             req = report["checks"]["required_artifacts"]
             self.assertFalse(req["passed"])
             self.assertIn("docs/v2/local-install-candidate.zh-CN.md", req["missing_artifacts"])
+
+    def test_platform_and_commands_reflect_this_replay(self) -> None:
+        checks = {
+            "core_task_request_prepare_audit": {"passed": True},
+            "independent_audit_unknown_review": {"passed": True},
+            "bench_dev": {"passed": True},
+        }
+        for system, label in (("Linux", "Linux"), ("Darwin", "macOS")):
+            with (
+                self.subTest(system=system),
+                patch("tools.final_acceptance.platform.system", return_value=system),
+                patch("tools.final_acceptance.platform.python_version", return_value="3.11.5"),
+                patch("tools.final_acceptance._execute_checks", return_value=checks),
+            ):
+                report = run_final_acceptance(PROJECT, include_package_audit=False, run_in_clean_copy=False)
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["verified_platforms"], [f"{label} / Python 3.11.5"])
+                self.assertEqual(
+                    set(report["unverified_platforms"]),
+                    ({"Windows", "Linux", "macOS"} - {label}) | {"Python versions outside this run"},
+                )
+                commands = report["reproducible_commands"]
+                self.assertIn("python -m tools.final_acceptance --skip-package-audit", commands)
+                self.assertFalse(any("tools.package_audit" in cmd for cmd in commands))
+                self.assertNotIn("9.90s", " ".join(report["known_remaining_risks"]))
+
+        checks["core_task_request_prepare_audit"]["passed"] = False
+        with patch("tools.final_acceptance._execute_checks", return_value=checks):
+            report = run_final_acceptance(PROJECT, include_package_audit=False, run_in_clean_copy=False)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["verified_platforms"], [])
+        self.assertFalse(report["safety_guards"]["zero_known_serious_false_pass"])
+
+    def test_invalid_reports_fail_even_with_expected_process_exit_codes(self) -> None:
+        def run(args, *, cwd, env):
+            self.assertEqual(args[0], "traceveil")
+            code, stdout = 0, "{}"
+            if args[1] == "prepare":
+                Path(args[args.index("--out") + 1]).write_bytes(b"candidate")
+            elif args[1] == "audit":
+                candidate = Path(args[args.index("--candidate") + 1])
+                if candidate.read_bytes().endswith(b"DEMO_ONLY_NOT_A_CREDENTIAL\n"):
+                    code, stdout = 1, ""  # A crash can have the expected negative exit code.
+                elif candidate.suffix == ".txt":
+                    code, stdout = 3, '{"format":"traceveil-v2-report-v1","exit_code":0}'
+                else:
+                    stdout = '{"format":"traceveil-v2-report-v1","exit_code":0}'
+            elif args[1] == "bench":
+                stdout = '{"group_e":{"overall":null},"corpus":[],"paired_cd":false}'
+            return subprocess.CompletedProcess(args, code, stdout=stdout)
+
+        with patch("tools.final_acceptance._run_cli", side_effect=run):
+            report = run_final_acceptance(PROJECT, include_package_audit=False, run_in_clean_copy=False)
+        checks = report["checks"]
+        self.assertNotIn("package_audit", checks)
+        self.assertEqual(checks["core_task_request_prepare_audit"]["tamper_actual_exit_code"], 1)
+        self.assertFalse(checks["core_task_request_prepare_audit"]["passed"])
+        self.assertTrue(checks["core_task_traceback_prepare_audit"]["passed"])
+        self.assertFalse(checks["independent_audit_unknown_review"]["passed"])
+        self.assertFalse(checks["bench_dev"]["passed"])
+        self.assertIsNone(checks["bench_dev"]["group_e_summary"]["any_residual_rate"])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import unittest
 
-from traceveil.v2.preflight_check import (
+from tools.preflight_check import (
     REQUIRED_LOCAL_ENTRYPOINTS,
     run_preflight_check,
 )
@@ -36,7 +36,7 @@ def _make_clean_mini_copy(dst: Path) -> None:
             t = dst / extra
             t.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(PROJECT / extra, t)
-    for folder in ("examples", "schemas", "scripts", "src/traceveil/v2"):
+    for folder in ("examples", "schemas", "scripts", "tools", "src/traceveil/v2"):
         if (PROJECT / folder).is_dir():
             shutil.copytree(
                 PROJECT / folder,

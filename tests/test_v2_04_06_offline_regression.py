@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from traceveil.v2.offline_audit import (
+from tools.offline_audit import (
     SYSTEM_BOUNDARIES,
     run_desktop_controller_offline_audit,
     run_isolated_python_check,

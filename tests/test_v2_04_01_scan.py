@@ -84,6 +84,24 @@ class ScanCommandTests(unittest.TestCase):
         self.assertEqual(report["sections"]["utility"]["status"], "error")
         self.assertIn("invalid_json", {issue["code"] for issue in report["issues"]})
 
+    def test_invalid_traceback_number_stays_an_error_in_coverage(self):
+        self.environment["PYTHONINTMAXSTRDIGITS"] = "640"
+        digits = "9" * 641
+        payload = (
+            "Traceback (most recent call last):\n"
+            f'  File "app.py", line {digits}, in f\n'
+            "ValueError: SCAN_PRIVATE_MARKER_4d2\n"
+        )
+        report = self.assert_report(
+            self.run_cli("scan", "-", "--kind", "python-traceback", input_text=payload), 2,
+        )
+        coverage = report["sections"]["coverage"]
+        self.assertEqual(coverage["status"], "error")
+        self.assertIn("invalid_traceback_number", coverage["reason_codes"])
+        issue = next(i for i in report["issues"] if i["code"] == "invalid_traceback_number")
+        self.assertEqual((issue["source"], issue["line"]), (1, 2))
+        self.assertNotIn(digits, json.dumps(report))
+
     def test_unsupported_format_returns_three_without_opening_or_echoing_path(self):
         absent = self.cwd / "SCAN_PRIVATE_MARKER_4d2" / "not-read.log"
         report = self.assert_report(self.run_cli("scan", absent, "--kind", "unknown-kind"), 3)

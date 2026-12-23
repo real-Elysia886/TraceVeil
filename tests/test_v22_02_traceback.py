@@ -365,6 +365,28 @@ class V2202TracebackTests(unittest.TestCase):
         self.assertEqual(external_checked.exit_code, 1, external_checked.report.to_public_dict())
         self.assertNotIn("SYNTHETIC_DELETED", external_checked.report.to_public_json())
 
+    def test_bundle_indentation_preserves_checks_for_escaped_source_literals(self):
+        marker = "SYNTHETIC_DELETED_CANARY_2730"
+        src = source(
+            'Traceback (most recent call last):\n  File "app.py", line 1, in run\n'
+            f'    print("{marker}")\nValueError: dummy\n'
+        )
+        records = [
+            {"type": "frame", "chain_index": 0, "frame_index": 1, "file": "alias", "line": 1, "function": "run"},
+            {"type": "exception", "chain_index": 0, "relation": "primary", "exception_type": "ValueError"},
+        ]
+        escaped = "".join(f"\\u{ord(char):04x}" for char in marker)
+        for indent in (None, 2):
+            for label, note in (("clean", "benign"), ("value", {"detail": marker}), ("key", {marker: 1})):
+                with self.subTest(indent=indent, label=label):
+                    bundle = {"format": "external-bundle-v1", "records": records, "note": note}
+                    payload = json.dumps(bundle, indent=indent).replace(marker, escaped).encode()
+                    checked = audit_candidate([src], payload)
+                    self.assertEqual(checked.exit_code, 0 if label == "clean" else 1, checked.report.to_public_dict())
+                    if label != "clean":
+                        self.assertIn("traceback_source_code_residual", checked.report.utility.reason_codes)
+                        self.assertNotIn(marker, checked.report.to_public_json())
+
     def test_file_identity_rejects_conflicts_paths_and_cross_frame_alias_shifts(self):
         src = source(
             'Traceback (most recent call last):\n  File "/srv/app.py", line 7, in load\n'

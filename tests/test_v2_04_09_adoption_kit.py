@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from traceveil.v2.adoption_kit import (
+from tools.adoption_kit import (
     AdoptionObservationError,
     ObservationRecord,
     parse_observation_dict,

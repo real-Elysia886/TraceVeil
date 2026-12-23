@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import UserDict
-from contextlib import redirect_stdout
 import copy
 import hashlib
 import json
@@ -27,15 +26,11 @@ from traceveil.v2.contracts import (
     InputKind,
     Location,
     PolicyAction,
-    RecordKind,
     SectionStatus,
-    ShareHeader,
-    ShareRecord,
     TextSpan,
     _freeze_json_value,
     _require_utf8_str,
-    _thaw_json_value,
-    serialize_candidate,
+    thaw_json_value,
 )
 from traceveil.v2.detect_entities import (
     _locate_json_field_value_span,
@@ -45,8 +40,8 @@ from traceveil.v2.detect_secrets import (
     ALL_HIGH_RISK_KEYS,
     _KEY_ALTERNATION,
     _KV_ASSIGN_RE,
-    _is_safe_placeholder,
-    _normalize_key,
+    is_safe_placeholder,
+    normalize_secret_key,
     _strip_quotes_span,
     detect_high_risk_in_record,
     detect_high_risk_in_text,
@@ -60,24 +55,24 @@ from traceveil.v2.perf_bench import (
     LOCKED_SAMPLE_BYTES,
     LOCKED_SAMPLE_COMBINED_SHA256,
     PerfSampleRun,
-    TIMING_BOUNDARIES,
     _canonical_json_bytes,
     _perf_source_tree_sha256,
     build_1mib_representative_sample,
     compare_outputs_modulo_aliases,
     evaluate_perf_protocol,
+    measure_in_current_process,
     run_locked_perf_protocol,
     verify_perf_protocol_report,
 )
-from traceveil.v2.service import _audit_candidate_with_cache, audit_candidate, prepare_candidate
+from traceveil.v2.service import audit_candidate, prepare_candidate
 from traceveil.v2.verify_privacy import (
     _candidate_scan_views,
     _fast_native_jsonl_record_masks,
 )
 from traceveil.v2.verify_request import verify_request_correlation
 from traceveil.v2.policy import PolicyPlan, resolve_policy
-from traceveil.v2.adapter_jsonl import DEFAULT_REQUEST_CONFIG, adapt_jsonl_source
-from traceveil.v2.project import _project_sources_with_cache, project_sources
+from traceveil.v2.adapter_jsonl import adapt_jsonl_source
+from traceveil.v2.project import project_sources
 from traceveil.v2.render import render_projection
 from provenance_test_support import ephemeral_keypair, sign_document, trust_map
 
@@ -191,7 +186,7 @@ def _native_candidate(record_fields: dict[str, object], *, extra_top: bool = Fal
 
 
 class V210404PerfVerdictTests(unittest.TestCase):
-    def test_shared_adapter_fast_path_matches_full_projection_and_audit(self):
+    def test_staged_benchmark_matches_full_projection_and_independently_audits_originals(self):
         sources = read_sources([
             paste_input(
                 '{"request_id":"req-fast-1","status":504,"authorization":"SYNTH_TOKEN_FAST_PATH"}\n',
@@ -203,11 +198,6 @@ class V210404PerfVerdictTests(unittest.TestCase):
                 declared_kind=InputKind.REQUEST_JSONL,
             ),
         ])
-        cache = {
-            source.source_id: (source, adapt_jsonl_source(source), DEFAULT_REQUEST_CONFIG)
-            for source in sources
-        }
-
         def deterministic_rng():
             sequence = [0]
 
@@ -220,24 +210,29 @@ class V210404PerfVerdictTests(unittest.TestCase):
         full_projection = project_sources(
             sources, allowed_basenames={"client.py"}, rng=deterministic_rng()
         )
-        cached_projection = _project_sources_with_cache(
-            sources,
-            allowed_basenames={"client.py"},
-            rng=deterministic_rng(),
-            _adapted_request_sources=cache,
-        )
         full_bytes = render_projection(full_projection, envelope_format=EnvelopeFormat.JSONL).payload_bytes
-        cached_bytes = render_projection(cached_projection, envelope_format=EnvelopeFormat.JSONL).payload_bytes
-        self.assertEqual(full_bytes, cached_bytes)
         full_audit = audit_candidate(sources, full_bytes, profile="request", allowed_basenames={"client.py"})
-        cached_audit = _audit_candidate_with_cache(
-            sources,
-            cached_bytes,
-            profile="request",
-            allowed_basenames={"client.py"},
-            _adapted_request_sources=cache,
-        )
-        self.assertEqual(full_audit.report.to_public_dict(), cached_audit.report.to_public_dict())
+
+        def check_bytes_and_audit(originals, candidate, **kwargs):
+            self.assertEqual(candidate, full_bytes)
+            observed = audit_candidate(originals, candidate, **kwargs)
+            self.assertEqual(observed.report.to_public_dict(), full_audit.report.to_public_dict())
+            return observed
+
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / name for name in ("gateway.jsonl", "app.jsonl")]
+            for path, source in zip(paths, sources):
+                path.write_bytes(source.raw_bytes)
+            with (
+                patch("traceveil.v2.aliasing.secrets.token_bytes", deterministic_rng()),
+                patch("traceveil.v2.perf_bench.audit_candidate", side_effect=check_bytes_and_audit) as audit,
+                patch("traceveil.v2.service.adapt_jsonl_source", wraps=adapt_jsonl_source) as parse,
+            ):
+                result = measure_in_current_process(*paths, warmup=False)
+            self.assertTrue(result["ok"])
+            audit.assert_called_once()
+            self.assertEqual([call.args[0].raw_bytes for call in parse.call_args_list],
+                             [src.raw_bytes for src in sources])
 
     def test_cli_check_keeps_hand_authored_locked_30_run_report_pending(self):
         result = _check_cli(_make_report())
@@ -440,6 +435,29 @@ class V210404PerfVerdictTests(unittest.TestCase):
         self.assertFalse(checked["valid"])
         self.assertIn("peak_memory_budget_exceeded", checked["blocking_reasons"])
 
+    def test_checker_reports_invalid_mode_and_platform_without_assuming_the_local_os(self):
+        for name, value, reason in (
+            ("measurement_mode", "unknown", "invalid_measurement_mode"),
+            ("measurement_mode", [], "invalid_measurement_mode"),
+            ("measurement_platform", "unknown", "unsupported_measurement_platform"),
+        ):
+            with self.subTest(field=name, value=value):
+                report = _make_report()
+                report[name] = value
+                checked = verify_perf_protocol_report(report)
+                self.assertFalse(checked["valid"])
+                self.assertFalse(checked["meets_formal_target"])
+                self.assertIn(reason, checked["blocking_reasons"])
+                self.assertIsNone(checked["recomputed"])
+
+    def test_checker_rejects_stage_sum_overflow_even_when_all_values_are_finite(self):
+        report = _make_report()
+        report["raw_runs"][0].update(parse_ms=1e308, verify_ms=1e308)
+        checked = verify_perf_protocol_report(report)
+        self.assertFalse(checked["valid"])
+        self.assertIn("stage_total_mismatch", checked["blocking_reasons"])
+        self.assertEqual(checked["recomputed"]["valid_runs"], 29)
+
     def test_mocked_formal_runner_retains_all_thirty_process_rows(self):
         with patch(
             "traceveil.v2.perf_bench._run_one_isolated_subprocess",
@@ -465,7 +483,7 @@ class V210404PerfVerdictTests(unittest.TestCase):
         frozen = _freeze_json_value(custom)
         self.assertEqual(dict(frozen), {"nested": ("value", 3)})
         self.assertIsInstance(frozen, MappingProxyType)
-        self.assertEqual(_thaw_json_value(frozen), {"nested": ["value", 3]})
+        self.assertEqual(thaw_json_value(frozen), {"nested": ["value", 3]})
 
     def test_secret_assignment_regex_fast_pattern_matches_reference_matrix(self):
         old_pattern = __import__("re").compile(
@@ -490,8 +508,8 @@ class V210404PerfVerdictTests(unittest.TestCase):
         )
         for text in samples:
             with self.subTest(text=text):
-                old = [(m.span(), _normalize_key(m.group("qkey")), m.group("val")) for m in old_pattern.finditer(text)]
-                new = [(m.span(), _normalize_key(m.group("qkey")), m.group("val")) for m in _KV_ASSIGN_RE.finditer(text)]
+                old = [(m.span(), normalize_secret_key(m.group("qkey")), m.group("val")) for m in old_pattern.finditer(text)]
+                new = [(m.span(), normalize_secret_key(m.group("qkey")), m.group("val")) for m in _KV_ASSIGN_RE.finditer(text)]
                 self.assertEqual(new, old)
 
     def test_entity_prefilter_keeps_ip_email_host_and_path_detection(self):
@@ -538,9 +556,9 @@ class V210404PerfVerdictTests(unittest.TestCase):
             with self.subTest(text=text):
                 expected = []
                 for match in legacy.finditer(text):
-                    norm_key = _normalize_key(match.group("qkey"))
+                    norm_key = normalize_secret_key(match.group("qkey"))
                     raw_value = match.group("val")
-                    if norm_key not in ALL_HIGH_RISK_KEYS or _is_safe_placeholder(raw_value):
+                    if norm_key not in ALL_HIGH_RISK_KEYS or is_safe_placeholder(raw_value):
                         continue
                     value_start, value_end = _strip_quotes_span(text, *match.span("val"))
                     if value_end <= value_start:

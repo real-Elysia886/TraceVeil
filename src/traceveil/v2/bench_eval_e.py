@@ -25,7 +25,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from .adapter_jsonl import DEFAULT_REQUEST_CONFIG, adapt_jsonl_source
-from .bench_spec import BenchSpecError, GroundTruthCase, GroundTruthSpan
+from .bench_spec import BenchSpecError, GroundTruthCase
 from .contracts import (
     AuditReport,
     ContractError,

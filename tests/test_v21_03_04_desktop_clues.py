@@ -9,12 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
 
-from traceveil.v2.contracts import InputKind, LocalDiagnosticQuery, QueryKind, RecordKind
-from traceveil.v2.desktop_app import DesktopAppController, create_tk_desktop_app
-from traceveil.v2.service import audit_candidate
+from traceveil.v2.contracts import InputKind, LocalDiagnosticQuery, QueryKind, RecordKind, ShareRecord
+from traceveil.v2.desktop_app import DesktopAppController, _retained_clues, create_tk_desktop_app
 
 
 class _Clipboard:
@@ -117,26 +114,13 @@ class V210304DesktopClueTests(unittest.TestCase):
         self.assertEqual(controller.state.preview_text, "")
 
     def test_single_request_record_retains_its_physical_line(self):
-        controller = DesktopAppController(_Clipboard())
-        controller.load_demo(run_verify=True)
-        snapshot = controller.active_snapshot
-        self.assertIsNotNone(snapshot)
-        controller._query = LocalDiagnosticQuery(QueryKind.HTTP_STATUS, status_filter=502)
-        record = SimpleNamespace(
-            kind=RecordKind.REQUEST_RECORD,
-            source=1,
+        record = ShareRecord(
+            source=1, record=1, kind=RecordKind.REQUEST_RECORD,
             fields={"request": "safe-alias", "status": 502, "event": "BadGateway", "line": 42},
         )
-        parsed = SimpleNamespace(records=[record])
-        with patch("traceveil.v2.desktop_app.parse_candidate_bytes", return_value=parsed), patch.object(
-            type(controller._session), "is_snapshot_valid", return_value=True
-        ):
-            state = controller._build_state(
-                banner="test",
-                report=controller._session.last_report,
-                snapshot=snapshot,
-            )
-        self.assertTrue(any("来源 1" in clue and "42" in clue and "BadGateway" in clue for clue in state.retained_clues))
+        query = LocalDiagnosticQuery(QueryKind.HTTP_STATUS, status_filter=502)
+        self.assertEqual(_retained_clues([record], query), ("来源 1 · 第 42 行 · BadGateway (HTTP 502)",))
+        self.assertEqual(_retained_clues([record], LocalDiagnosticQuery()), ())
 
     def test_alias_mismatch_locates_candidate_88_and_expected_42(self):
         controller = DesktopAppController(_Clipboard())
@@ -309,7 +293,6 @@ class V210304DesktopClueTests(unittest.TestCase):
                 query_combo.event_generate("<<ComboboxSelected>>")
                 root.update()
                 status_entry = entries[1]
-                modules_entry = entries[2]
                 self.assertEqual(controller.run_prepare_sync().exit_code, 0)
                 root.update()
                 self.assertTrue(any("来源 1" in clue and "42" in clue for clue in controller.state.retained_clues))
@@ -451,7 +434,6 @@ class V210304DesktopClueTests(unittest.TestCase):
         controller.set_http_status(504)
         self.assertEqual(controller.run_prepare_sync().exit_code, 0)
         approved = controller.active_snapshot
-        original_preview = controller.state.preview_text
         result = controller.audit_external_candidate(approved.payload_bytes.replace(b'"line":42', b'"line":88'))
         self.assertEqual(result.exit_code, 1)
         self.assertIn("88", controller.state.first_difference)
