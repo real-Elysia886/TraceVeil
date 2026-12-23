@@ -16,7 +16,19 @@ research/*
 !research/rust_join_probe/README.md
 !research/rust_join_probe/src/
 !research/rust_join_probe/src/lib.rs
+!research/disclosure_pipeline_benchmark.py
+!research/min_disclosure_experiment.py
+!research/rust_jsonl_probe/
+!research/rust_jsonl_probe/Cargo.toml
+!research/rust_jsonl_probe/Cargo.lock
+!research/rust_jsonl_probe/build.rs
+!research/rust_jsonl_probe/README.md
+!research/rust_jsonl_probe/benchmark.py
+!research/rust_jsonl_probe/load_probe.py
+!research/rust_jsonl_probe/src/
+!research/rust_jsonl_probe/src/lib.rs
 research/rust_join_probe/target/
+research/rust_jsonl_probe/target/
 docs/v2/launcher.zh-CN.md
 docs/v2.1/launcher.zh-CN.md
 

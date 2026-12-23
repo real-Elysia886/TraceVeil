@@ -256,13 +256,12 @@ def _disclose(args: argparse.Namespace) -> int:
     """Create a minimum-disclosure witness and audit its exact bytes locally."""
     from .v2.disclosure import (
         audit_request_disclosure,
-        plan_request_disclosure,
+        _plan_request_disclosure_with_adapters,
         render_request_disclosure,
     )
-    from .v2.project import project_sources
+    from .v2.project import project_validated_sources
     from .v2.render import sanitize_question_text
-    from .v2.contracts import ShareHeader
-    from .v2.contracts import SHARE_FORMAT_V2
+    from .v2.contracts import SHARE_FORMAT_V2, ShareHeader
 
     if len(args.status) != 1 or not args.source:
         raise TraceVeilError("invalid_status_filter")
@@ -276,18 +275,23 @@ def _disclose(args: argparse.Namespace) -> int:
         profile="request",
         question=args.question,
     )
-    plan = plan_request_disclosure(sources, target_status=args.status[0])
+    plan, parsed_requests = _plan_request_disclosure_with_adapters(
+        sources, target_status=args.status[0]
+    )
     if plan.status is not SectionStatus.PASS:
         report = {**plan.to_public_dict(), "exit_code": plan.exit_code}
         sys.stdout.write(json.dumps(report, ensure_ascii=True, indent=2) + "\n")
         return plan.exit_code
 
-    projection = project_sources(
+    projection = project_validated_sources(
         sources,
         profile="request",
         question=args.question,
         query=query,
+        parsed_requests=parsed_requests,
     )
+    # Drop full parsed source fields before the independent audit reparses them.
+    del parsed_requests
     rendered = render_request_disclosure(
         projection,
         plan,

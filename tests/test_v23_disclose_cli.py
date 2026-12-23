@@ -9,8 +9,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from traceveil.cli import main
+from traceveil.v2 import disclosure, project
 
 
 class V23DiscloseCliTests(unittest.TestCase):
@@ -54,6 +56,40 @@ class V23DiscloseCliTests(unittest.TestCase):
             self.assertEqual(len(rows), 3)
             self.assertEqual(rows[1]["record"], 1)
             self.assertEqual(rows[2]["record"], 1)
+
+    def test_disclose_reuses_generation_parse_but_audit_reparses_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gateway, app = self._write_sources(root)
+            original_disclosure_adapter = disclosure.adapt_jsonl_source
+            original_project_adapter = project.adapt_jsonl_source
+            output = StringIO()
+            with (
+                patch.object(
+                    disclosure,
+                    "adapt_jsonl_source",
+                    wraps=original_disclosure_adapter,
+                ) as disclosure_adapter,
+                patch.object(
+                    project, "adapt_jsonl_source", wraps=original_project_adapter
+                ) as project_adapter,
+                redirect_stdout(output),
+            ):
+                code = main(
+                    [
+                        "disclose",
+                        "--source", str(gateway),
+                        "--source", str(app),
+                        "--kind", "request-jsonl",
+                        "--status", "504",
+                        "--format", "jsonl",
+                    ]
+                )
+
+            report = json.loads(output.getvalue())
+            self.assertEqual(code, 0, report)
+            self.assertEqual(disclosure_adapter.call_count, 4)
+            self.assertEqual(project_adapter.call_count, 0)
 
     def test_disclose_review_never_creates_output(self):
         with tempfile.TemporaryDirectory() as directory:

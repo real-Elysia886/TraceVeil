@@ -18,6 +18,8 @@ cargo test --release
 ```
 
 The two unit tests cover duplicate multiplicity and the column-length error.
-The checked-in Python experiment in `research/min_disclosure_experiment.py`
-measures the cross-language call and conversion overhead against the indexed
-Python baseline.
+The historical timing numbers for this join-only probe are not reproduced by a
+tracked Python harness. `research/min_disclosure_experiment.py` is a separate
+pure-Python disclosure experiment and does not load this extension. See the
+tracked `research/rust_jsonl_probe` experiment for a reproducible comparison
+that covers batched JSONL parsing and structured extraction.

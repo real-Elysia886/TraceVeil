@@ -257,6 +257,24 @@ def plan_request_disclosure(
     return plan
 
 
+def _plan_request_disclosure_with_adapters(
+    sources: Sequence[Source],
+    *,
+    config: RequestJSONLConfig = DEFAULT_REQUEST_CONFIG,
+    target_status: int = 504,
+    source_scopes: Mapping[int, str] | None = None,
+    max_correlation_pairs: int = 50_000,
+) -> tuple[DisclosurePlan, Mapping[int, AdapterResult]]:
+    """Return the disclosure plan and its private, invocation-local adapters.
+
+    The adapters are suitable for the generation projection in the same call.
+    ``audit_request_disclosure`` still reparses the originals independently.
+    """
+    return _original_evidence(
+        sources, config, target_status, source_scopes, max_correlation_pairs
+    )
+
+
 def _record_kind(fields: Mapping[str, Any]) -> RecordKind:
     if "event" in fields or "line" in fields:
         return RecordKind.REQUEST_APP
