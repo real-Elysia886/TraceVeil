@@ -260,6 +260,9 @@ def _disclose(args: argparse.Namespace) -> int:
         render_request_disclosure,
     )
     from .v2.project import project_sources
+    from .v2.render import sanitize_question_text
+    from .v2.contracts import ShareHeader
+    from .v2.contracts import SHARE_FORMAT_V2
 
     if len(args.status) != 1 or not args.source:
         raise TraceVeilError("invalid_status_filter")
@@ -294,8 +297,12 @@ def _disclose(args: argparse.Namespace) -> int:
         sources,
         rendered.payload_bytes,
         target_status=args.status[0],
-        question=rendered.header.question,
-        expected_header=rendered.header.to_dict(),
+        expected_header=ShareHeader(
+            format=SHARE_FORMAT_V2,
+            version=2,
+            profile="request",
+            question=sanitize_question_text(args.question),
+        ).to_dict(),
     )
     report = {
         **checked.to_public_dict(),

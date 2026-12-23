@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 from contextlib import redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -72,6 +75,60 @@ class V23DiscloseCliTests(unittest.TestCase):
             self.assertEqual(code, 3)
             self.assertEqual(report["status"], "review")
             self.assertFalse(output.exists())
+
+    def test_disclose_markdown_writes_the_audited_candidate_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gateway, app = self._write_sources(root)
+            output = root / "witness.md"
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+            completed = subprocess.run(
+                [
+                    sys.executable, "-m", "traceveil", "disclose",
+                    "--source", str(gateway),
+                    "--source", str(app),
+                    "--kind", "request-jsonl",
+                    "--status", "504",
+                    "--format", "markdown",
+                    "--out", str(output),
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            report = json.loads(completed.stdout)
+            self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+            self.assertEqual(report["status"], "pass")
+            self.assertEqual(report["candidate"]["envelope_format"], "markdown")
+            payload = output.read_text(encoding="utf-8")
+            self.assertTrue(payload.startswith("# TraceVeil Share ("))
+            self.assertIn("```jsonl\n", payload)
+            self.assertTrue(payload.endswith("```\n"))
+
+    def test_disclose_audit_expectation_is_derived_from_cli_question(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gateway, app = self._write_sources(root)
+            output = root / "witness.jsonl"
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                code = main([
+                    "disclose",
+                    "--source", str(gateway),
+                    "--source", str(app),
+                    "--kind", "request-jsonl",
+                    "--status", "504",
+                    "--question", "share [REDACTED] evidence",
+                    "--format", "jsonl",
+                    "--out", str(output),
+                ])
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report["status"], "pass")
 
 
 if __name__ == "__main__":
