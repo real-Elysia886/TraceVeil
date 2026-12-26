@@ -107,11 +107,10 @@ foreach ($suite in 'evidence', 'reply', 'recheck', 'roundtrip') {
 }
 ```
 
-需要重新构建时，在准备好 PyInstaller 的 Windows 开发环境中执行以下命令。第一条创建 wheel，第二条创建桌面程序并运行真机窗口检查。完整试用包的构建方法见[试用说明](trial.zh-CN.md)。
+在已安装 PyInstaller 和上述构建工具的 Windows x64 环境中，运行下面的命令可从当前源码生成新试用包。请使用仓库外尚不存在的输出目录。[构建脚本](../../scripts/build_trial.py)会检查解压后的桌面程序、隔离安装的 wheel 和固定基准。新构建的指纹可能不同，重建封存总包请使用第 1 节的原审阅包。使用方法见[试用说明](trial.zh-CN.md)。
 
 ```powershell
-py -3.13 scripts/build_v21_candidate.py --build --out-dir "$run/wheel"
-py -3.13 scripts/build_windows_desktop.py --smoke --mode pyinstaller --build --out-dir "$run/desktop"
+py -3.13 -I -B scripts/build_trial.py --out-dir "$run/trial"
 ```
 
 ## 5. 竞赛材料可以引用哪些结果

@@ -39,9 +39,9 @@ def _make_clean_mini_copy(dst: Path) -> None:
             t = dst / extra
             t.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(PROJECT / extra, t)
-    # Development handoffs link directly to regression cases. Keep those real
-    # targets in the isolated tree so a stale test link still fails preflight.
-    for folder in ("examples", "schemas", "scripts", "tools", "tests", "src/traceveil/v2"):
+    # Development handoffs link to tests, evidence and trial forms. Use real
+    # targets when present. The smaller trial source omits the handoff tree.
+    for folder in ("examples", "schemas", "scripts", "tools", "tests", "src/traceveil/v2", "handoff/v2.3"):
         if (PROJECT / folder).is_dir():
             shutil.copytree(
                 PROJECT / folder,
@@ -61,7 +61,13 @@ class V20504PreflightTests(unittest.TestCase):
             root = Path(tmp)
             _make_clean_mini_copy(root)
             handoff = root / "docs/v2/fixture-handoff.md"
-            handoff.write_text("[Regression](../../tests/test_v2_05_04_preflight.py)", encoding="utf-8")
+            handoff.write_text(
+                "[Regression](../../tests/test_v2_05_04_preflight.py)\n"
+                "[Evidence](../../handoff/v2.3/fixture.json)\n", encoding="utf-8"
+            )
+            evidence = root / "handoff/v2.3/fixture.json"
+            evidence.parent.mkdir(parents=True, exist_ok=True)
+            evidence.write_text("{}", encoding="utf-8")
             roadmap = root / "ROADMAP.md"
             roadmap.write_text("[Handoff](docs/v2/fixture-handoff.md)", encoding="utf-8")
 
@@ -70,8 +76,14 @@ class V20504PreflightTests(unittest.TestCase):
                 return next(item["status"] for item in items if item["check_id"] == "markdown_links")
 
             self.assertEqual(status(), "pass")
-            (root / "tests/test_v2_05_04_preflight.py").unlink()
+            evidence.unlink()
             self.assertEqual(status(), "fail")
+            evidence.write_text("{}", encoding="utf-8")
+            regression = root / "tests/test_v2_05_04_preflight.py"
+            regression.unlink()
+            self.assertEqual(status(), "fail")
+            shutil.copy2(PROJECT / "tests/test_v2_05_04_preflight.py", regression)
+            self.assertEqual(status(), "pass")
             handoff.unlink()
             self.assertEqual(status(), "fail")
 
