@@ -1,184 +1,29 @@
+"""Compatibility import for the consolidated research experiment."""
+
 from __future__ import annotations
 
-import json
-from collections import defaultdict
-from collections import Counter
-import time
+from pathlib import Path
+import sys
 
-# Deterministic synthetic gateway and application inputs. The repeated A rows
-# are separate retry evidence and therefore remain separate query answers.
-G = [
-    {"request_id": "req-A", "status": 504, "authorization": "SYNTH_SECRET_ALPHA", "noise": "drop-me"},
-    {"request_id": "req-A", "status": 504, "authorization": "SYNTH_SECRET_ALPHA", "noise": "drop-me"},
-    {"request_id": "req-B", "status": 504, "authorization": "SYNTH_SECRET_BETA", "noise": "drop-me"},
-]
-A = [
-    {"req": "req-A", "event": "TimeoutError", "line": 42, "file": "/srv/private/alice/app.py", "noise": "drop-me"},
-    {"req": "req-B", "event": "OtherError", "line": 50, "file": "/srv/private/bob/app.py", "noise": "drop-me"},
-    {"req": "req-A", "event": "RetryError", "line": 43, "file": "/srv/private/alice/app.py", "noise": "drop-me"},
-]
-SENSITIVE = ("SYNTH_SECRET_ALPHA", "SYNTH_SECRET_BETA", "/srv/private/alice/app.py", "/srv/private/bob/app.py")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-def answers(gateway, app):
-    out = Counter()
-    for gi, g in enumerate(gateway, 1):
-        if type(g.get("status")) is not int or g["status"] != 504:
-            continue
-        rid = g.get("request_id")
-        if type(rid) not in (str, int) or rid == "":
-            continue
-        for ai, a in enumerate(app, 1):
-            req, event, line = a.get("req"), a.get("event"), a.get("line")
-            if type(req) is type(rid) and req == rid and type(event) is str and event and type(line) is int and line > 0:
-                out[((1, gi), (2, ai), event, line)] += 1
-    return out
+from research import min_disclosure_experiment as _experiment
 
-def indexed_answers(gateway, app):
-    """Same query using a typed request-id index, preserving bag semantics."""
-    by_id = defaultdict(list)
-    for ai, record in enumerate(app, 1):
-        req, event, line = record.get("req"), record.get("event"), record.get("line")
-        if type(req) in (str, int) and req != "" and type(event) is str and event and type(line) is int and line > 0:
-            by_id[(type(req), req)].append((ai, event, line))
-    result = Counter()
-    for gi, record in enumerate(gateway, 1):
-        rid = record.get("request_id")
-        if type(record.get("status")) is int and record["status"] == 504 and type(rid) in (str, int) and rid != "":
-            for ai, event, line in by_id[(type(rid), rid)]:
-                result[((1, gi), (2, ai), event, line)] += 1
-    return result
+G = _experiment.G
+A = _experiment.A
+answers = _experiment.answers
+indexed_answers = _experiment.indexed_answers
+serialise = _experiment.serialise
+independent_audit = _experiment.independent_audit
 
-TRUTH = answers(G, A)
 
 def rows(mode):
-    if mode == "full":
-        return [{"source": 1, "record": i, **r} for i, r in enumerate(G, 1)] + [{"source": 2, "record": i, **r} for i, r in enumerate(A, 1)]
-    if mode == "request-id":
-        return [{"source": 1, "record": i, **r} for i, r in enumerate(G, 1) if r["request_id"] == "req-A"] + [{"source": 2, "record": i, **r} for i, r in enumerate(A, 1) if r["req"] == "req-A"]
-    if mode in ("join-whitelist", "proposed"):
-        ends = {(pos[0], pos[1]) for pair in TRUTH for pos in pair[:2]}
-        out = []
-        for source, records, allowed in ((1, G, ("request_id", "status")), (2, A, ("req", "event", "line"))):
-            for i, record in enumerate(records, 1):
-                if (source, i) in ends:
-                    out.append({"source": source, "record": i, **{k: record[k] for k in allowed}})
-        return out
-    raise ValueError(mode)
+    return _experiment.rows(mode, pseudonymized=False)
 
-
-def serialise(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
-
-def audit_answers_from_originals():
-    """Independent oracle: compute the fixed query directly over full inputs."""
-    expected = Counter()
-    for gateway_record, gateway in enumerate(G, 1):
-        status = gateway.get("status")
-        request_id = gateway.get("request_id")
-        if type(status) is not int or status != 504 or type(request_id) not in (str, int) or request_id == "":
-            continue
-        for app_record, app in enumerate(A, 1):
-            app_id, event, line = app.get("req"), app.get("event"), app.get("line")
-            if (type(app_id) is type(request_id) and app_id == request_id
-                    and type(event) is str and event
-                    and type(line) is int and line > 0):
-                expected[((1, gateway_record), (2, app_record), event, line)] += 1
-    return expected
-
-
-def independent_audit(candidate_bytes):
-    """Audit serialized read-back bytes against independently computed truth."""
-    expected = audit_answers_from_originals()
-    expected_positions = {pos for answer in expected for pos in answer[:2]}
-    expected_rows = []
-    for source, originals, allowed in (
-        (1, G, ("request_id", "status")),
-        (2, A, ("req", "event", "line")),
-    ):
-        for record_no, original in enumerate(originals, 1):
-            if (source, record_no) in expected_positions:
-                expected_rows.append({"source": source, "record": record_no,
-                                      **{key: original[key] for key in allowed if key in original}})
-    try:
-        view = json.loads(candidate_bytes)
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
-        return {"pass": False, "shape": False, "answers": False, "privacy": False, "answer_count": 0}
-    shape_ok = type(view) is list and view == expected_rows
-    view = view if type(view) is list else []
-    gateway = [r for r in view if type(r) is dict and r.get("source") == 1]
-    app = [r for r in view if type(r) is dict and r.get("source") == 2]
-    actual = Counter()
-    for g in gateway:
-        for a in app:
-            rid, app_id = g.get("request_id"), a.get("req")
-            event, line = a.get("event"), a.get("line")
-            if (type(g.get("status")) is int and g["status"] == 504
-                    and type(rid) in (str, int) and type(app_id) is type(rid) and app_id == rid
-                    and type(event) is str and event and type(line) is int and line > 0):
-                actual[((1, g.get("record")), (2, a.get("record")), event, line)] += 1
-    answer_ok = actual == expected
-    encoded = json.dumps(view, ensure_ascii=False)
-    protected_values = {
-        value
-        for records in (G, A)
-        for record in records
-        for key, value in record.items()
-        if key in {"authorization", "file"} and type(value) is str and value
-    }
-    privacy_ok = not any(secret in encoded for secret in protected_values)
-    return {
-        "pass": shape_ok and answer_ok and privacy_ok,
-        "shape": shape_ok,
-        "answers": answer_ok,
-        "privacy": privacy_ok,
-        "answer_count": sum(actual.values()),
-    }
 
 def report():
-    print("truth_answers", len(TRUTH), sorted((str(k), n) for k, n in TRUTH.items()))
-    assert indexed_answers(G, A) == TRUTH
-    full_size = len(json.dumps(rows("full"), separators=(",", ":")).encode())
-    for mode in ("full", "request-id", "join-whitelist", "proposed"):
-        candidate = rows(mode)
-        blob = serialise(candidate)
-        audited = independent_audit(blob)
-        visible_answer_count = audited["answer_count"]
-        # Full/request-filter include unprojected private values by construction.
-        privacy = not any(secret in blob.decode() for secret in SENSITIVE)
-        print(mode, "rows", len(candidate), "fields", sum(len(r) - 2 for r in candidate), "bytes", len(blob), "reduction_vs_full", round(100 * (1 - len(blob) / full_size), 1), "answers_visible", visible_answer_count, "privacy", privacy)
-    good = rows("proposed")
-    print("proposed_audit", independent_audit(serialise(good)))
-    omitted_retry = [r for r in good if not (r["source"] == 2 and r["record"] == 3)]
-    print("omitted_retry_audit", independent_audit(serialise(omitted_retry)))
-    wrong_pair = [dict(r) for r in good]
-    # Swap request IDs on two app rows. Total answer count remains unchanged,
-    # while the physical source-to-source answer pairs differ.
-    app_one = next(r for r in wrong_pair if r["source"] == 2 and r["record"] == 1)
-    app_two = next(r for r in wrong_pair if r["source"] == 2 and r["record"] == 2)
-    app_one["req"], app_two["req"] = app_two["req"], app_one["req"]
-    wrong_audit = independent_audit(serialise(wrong_pair))
-    print("wrong_pair_same_count", wrong_audit["answer_count"], "truth_count", sum(TRUTH.values()), "audit", wrong_audit)
-    extra = good + [{"source": 1, "record": 3, "request_id": "req-B", "status": 200, "noise": "extra"}]
-    print("extra_row_field_audit", independent_audit(serialise(extra)))
-    leaked = good + [{"source": 1, "record": 3, "authorization": "SYNTH_SECRET_BETA"}]
-    print("omitted_secret_reintroduced_audit", independent_audit(serialise(leaked)))
-    missing_field = [dict(row) for row in good]
-    del next(row for row in missing_field if row["source"] == 2 and row["record"] == 1)["event"]
-    print("missing_required_field_audit", independent_audit(serialise(missing_field)))
-    print("empty_candidate_audit", independent_audit(b"[]"))
-    print("malformed_candidate_audit", independent_audit(b"[{not-json}"))
-    duplicate_key = b'[{"source":1,"source":2,"record":1}]'
-    print("duplicate_protocol_key_audit", independent_audit(duplicate_key))
-    typed = [{"request_id": 504, "status": 504}]
-    typed_app = [{"req": "504", "event": "TimeoutError", "line": 42}]
-    print("typed_id_distinction", answers(typed, typed_app))
-    print("missing_field_and_no_answer", answers([{"request_id": "missing", "status": 504}], A))
-    start = time.perf_counter()
-    for _ in range(5000): answers(G, A)
-    print("query_5000_ms", round((time.perf_counter() - start) * 1000, 2))
-    start = time.perf_counter()
-    for _ in range(5000): indexed_answers(G, A)
-    print("indexed_query_5000_ms", round((time.perf_counter() - start) * 1000, 2))
+    return _experiment.report()
+
 
 if __name__ == "__main__":
     report()

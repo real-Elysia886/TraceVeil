@@ -72,9 +72,10 @@ _PACKAGE_PYTHON_FILES = frozenset({
 }) | frozenset("v2/" + name + ".py" for name in (
     "__init__", "adapter_jsonl", "adapter_terminal", "adapter_traceback",
     "aliasing", "bench_baselines", "bench_eval_e", "bench_families_core", "bench_families_extra",
-    "bench_pair_cd", "bench_runner", "bench_spec", "candidate_parser",
+    "bench_pair_cd", "bench_runner", "bench_spec", "brief", "brief_desktop", "candidate_parser",
     "case504_query", "contracts", "demo", "demo_sample", "desktop_app",
-    "desktop_bundle", "desktop_proto", "detect_entities", "detect_secrets", "disclosure", "ingest",
+    "desktop_bundle", "desktop_layout", "desktop_proto", "detect_entities", "detect_secrets", "diagnosis", "disclosure", "ingest",
+    "http_layout", "query_guidance", "replay", "reply",
     "perf_bench", "policy", "project", "provenance_sig", "release_bench", "release_gate",
     "render", "report_contract", "report_extensions", "reporting", "safe_io",
     "scan_service", "service", "third_party_adapter", "verify_privacy", "verify_request",
@@ -839,8 +840,9 @@ def _venv_python(environment: Path) -> Path:
     return environment / "Scripts" / "python.exe" if os.name == "nt" else environment / "bin" / "python"
 
 
-def _decode_json(result: subprocess.CompletedProcess[bytes] | None) -> object | None:
-    if result is None or result.returncode not in {0, 2, 3}:
+def _decode_json(result: subprocess.CompletedProcess[bytes] | None, *,
+                 allowed_exits: tuple[int, ...] = (0, 2, 3)) -> object | None:
+    if result is None or result.returncode not in allowed_exits:
         return None
     try:
         return json.loads(result.stdout.decode("utf-8", errors="strict") or result.stderr.decode("utf-8", errors="strict"))
@@ -1068,6 +1070,23 @@ def _installed_candidate_smoke(
         if not _is_passing_report(result, mode="audit", root=root):
             _raise("candidate_audit_failed")
         smoke.append("audit")
+        brief = runtime / "diagnostic-brief.md"
+        result = _run([str(console), "brief", "--demo", "--out", str(brief)], cwd=runtime, environment=env)
+        data = _read_smoke_output(brief)
+        if (result is None or result.returncode or not _private_process_output(result, root)
+                or not data or b"| S1#1 | S2#1 | `TimeoutError` | 42 |" not in data
+                or any(marker in data for marker in _RAW_VALUE_SENTINELS)):
+            _raise("candidate_brief_failed")
+        audit_args = [str(console), "audit", "--brief", "--demo", "--candidate", str(brief)]
+        for expected in (0, 1):
+            if expected:
+                brief.write_bytes(data.replace(b"| 42 |", b"| 88 |"))
+            result = _run(audit_args, cwd=runtime, environment=env)
+            if result is None or result.returncode != expected or not _private_process_output(result, root):
+                _raise("candidate_brief_audit_failed")
+        smoke.extend(("brief", "brief-audit", "brief-tamper-rejected"))
+        smoke.extend(_check_installed_reply(console, runtime, env, root))
+        smoke.extend(_check_installed_replay(console, runtime, env, root))
         if source_root is not None:
             _check_installed_bench(console, runtime, env, source_root)
             smoke.append("bench-dev")
@@ -1080,6 +1099,57 @@ def _read_smoke_output(path: Path) -> bytes | None:
         return path.read_bytes()
     except OSError:
         return None
+
+
+def _check_installed_reply(console: Path, runtime: Path, env: dict[str, str], root: Path) -> tuple[str, ...]:
+    brief_path = runtime / "cited-brief.md"
+    reply_path = runtime / "cited-reply.md"
+    made = _run([str(console), "brief", "--demo", "--ask-table", "--out", str(brief_path)],
+                cwd=runtime, environment=env)
+    data = _read_smoke_output(brief_path)
+    if (made is None or made.returncode or not _private_process_output(made, root) or not data
+            or b"| HTTP | Event | Line | Requests | Evidence |" not in data
+            or any(marker in data for marker in _RAW_VALUE_SENTINELS)):
+        _raise("candidate_reply_brief_failed")
+    good = (b"| HTTP | Event | Line | Requests | Evidence |\n| --- | --- | --- | --- | --- |\n"
+            b"| 504 | TimeoutError | 42 | 1 | S1#1->S2#1 |\n")
+    args = [str(console), "audit", "--brief", "--demo", "--ask-table", "--candidate", str(brief_path),
+            "--reply", str(reply_path)]
+    for reply, code, reason in ((good, 0, "reply_verified"), (good.replace(b"42", b"88"), 1, "reply_fact_mismatch"),
+                                (good + b"UNVERIFIED_SUGGESTION", 3, "reply_unverified_text")):
+        reply_path.write_bytes(reply)
+        result = _run(args, cwd=runtime, environment=env)
+        report = _decode_json(result, allowed_exits=(code,))
+        if (result is None or result.returncode != code or not _private_process_output(result, root)
+                or not isinstance(report, dict) or report.get("reason") != reason
+                or report.get("root_cause_verified") is not False or report.get("recommendations_verified") is not False
+                or "UNVERIFIED_SUGGESTION" in str(report)):
+            _raise("candidate_reply_audit_failed")
+    return ("reply", "reply-conflict-rejected", "reply-prose-reviewed")
+
+
+def _check_installed_replay(console: Path, runtime: Path, env: dict[str, str], root: Path) -> tuple[str, ...]:
+    packet = runtime / "switch.json"
+    result = _run([str(console), "explain", "--demo", "--replay-out", str(packet), "--json"],
+                  cwd=runtime, environment=env)
+    diagnosis = _decode_json(result, allowed_exits=(1,))
+    data = _read_smoke_output(packet)
+    if (result is None or result.returncode != 1 or not _private_process_output(result, root)
+            or not isinstance(diagnosis, dict) or diagnosis.get("reason") != "wrong_pair"
+            or diagnosis.get("replay_written") is not True or not data
+            or any(marker in data for marker in _RAW_VALUE_SENTINELS)):
+        _raise("candidate_explain_failed")
+    for status, expected in (("504", 0), ("200", 1)):
+        result = _run([str(console), "replay", str(packet), "--demo", "--status", status],
+                      cwd=runtime, environment=env)
+        report = _decode_json(result, allowed_exits=(expected,))
+        if (result is None or result.returncode != expected or not _private_process_output(result, root)
+                or not isinstance(report, dict) or report.get("reproduced") is not True
+                or not isinstance(report.get("local_check"), dict) or not isinstance(report.get("witness"), dict)
+                or report.get("local_check", {}).get("matches_reduction") is not (expected == 0)
+                or report.get("witness", {}).get("minimal_by_deletion") is not True):
+            _raise("candidate_replay_failed")
+    return ("explain", "replay", "replay-mismatch-rejected")
 
 
 def _check_negative_cases(
@@ -1255,7 +1325,9 @@ def run_package_audit(project_root: str | Path) -> PackageAuditReport:
     if _source_manifest(root, _source_input_paths(root)) != (source_files, source_digest):
         _raise("package_source_changed")
     # Keep the existing report shape for clients that consume the seven primary checks.
-    additional = ("scan", "headless-tkinter-blocked", "console-script", "bench-dev")
+    additional = ("scan", "headless-tkinter-blocked", "console-script", "bench-dev",
+                  "brief", "brief-audit", "brief-tamper-rejected", "reply", "reply-conflict-rejected",
+                  "reply-prose-reviewed", "explain", "replay", "replay-mismatch-rejected")
     return PackageAuditReport(
         status="pass",
         package_name=inspection.package_name,

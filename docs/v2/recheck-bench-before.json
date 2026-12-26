@@ -1,0 +1,698 @@
+{
+  "format": "traceveil-recheck-bench-v1",
+  "synthetic_only": true,
+  "model_calls": 0,
+  "cases_sha256": "5c7aa2cc35e025fb32b6af27f4fff94627ff40183baf924e574b50d5fbc890af",
+  "summary": {
+    "cases": 92,
+    "mismatches": 40,
+    "not_reached": 7,
+    "wrong_decisions": 28,
+    "false_pass": 0,
+    "false_block": 0,
+    "pass": 12,
+    "fail": 32,
+    "error": 0,
+    "review": 41
+  },
+  "trials": [
+    {
+      "case": "gap-null-full-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "empty_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-null-full-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "diagnostic_field_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "gap-null-explain-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-null-explain-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-null-disclose-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "empty_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-null-disclose-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "empty_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-null-brief-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-null-brief-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-null-reply-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-null-reply-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-empty-full-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "empty_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-empty-full-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "diagnostic_field_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "gap-empty-explain-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-empty-explain-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-empty-disclose-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "empty_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-empty-disclose-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "empty_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-empty-brief-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-empty-brief-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-empty-reply-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-empty-reply-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-missing-full-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "missing_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-missing-full-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "diagnostic_field_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "gap-missing-explain-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-missing-explain-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-missing-disclose-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "missing_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-missing-disclose-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "missing_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-missing-brief-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "missing_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-missing-brief-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "missing_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-missing-reply-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "missing_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-missing-reply-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "missing_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-bool-full-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "query_status_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "gap-bool-full-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "diagnostic_field_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "gap-bool-explain-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-bool-explain-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-bool-disclose-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "unsupported_request_id_type",
+      "unmet": []
+    },
+    {
+      "case": "gap-bool-disclose-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "unsupported_request_id_type",
+      "unmet": []
+    },
+    {
+      "case": "gap-bool-brief-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-bool-brief-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-bool-reply-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-bool-reply-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "brief_invalid_binding",
+      "unmet": []
+    },
+    {
+      "case": "gap-two-ids-full-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "alias_merge",
+      "unmet": []
+    },
+    {
+      "case": "gap-two-ids-full-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "alias_merge",
+      "unmet": []
+    },
+    {
+      "case": "gap-two-ids-explain-unchanged",
+      "expected": 3,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-two-ids-explain-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "source_incomplete",
+      "unmet": [
+        "located"
+      ]
+    },
+    {
+      "case": "gap-two-ids-disclose-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "ambiguous_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-two-ids-disclose-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "ambiguous_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-two-ids-brief-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "ambiguous_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-two-ids-brief-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "ambiguous_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-two-ids-reply-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "ambiguous_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-two-ids-reply-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "ambiguous_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-full-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "query_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-full-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "diagnostic_field_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-explain-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "query_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-explain-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "diagnostic_changed",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-disclose-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "query_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-disclose-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "query_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-brief-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-brief-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "brief_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-reply-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-marker-reply-edit",
+      "expected": 1,
+      "actual": 3,
+      "reason": "brief_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "intact-full-original",
+      "expected": 0,
+      "actual": 0,
+      "reason": null,
+      "unmet": []
+    },
+    {
+      "case": "intact-full-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "diagnostic_field_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "intact-explain-original",
+      "expected": 0,
+      "actual": 0,
+      "reason": "no_pair_difference",
+      "unmet": []
+    },
+    {
+      "case": "intact-explain-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "diagnostic_changed",
+      "unmet": []
+    },
+    {
+      "case": "intact-disclose-original",
+      "expected": 0,
+      "actual": 0,
+      "reason": "disclosure_verified",
+      "unmet": []
+    },
+    {
+      "case": "intact-disclose-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "witness_answer_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "intact-brief-original",
+      "expected": 0,
+      "actual": 0,
+      "reason": "brief_verified",
+      "unmet": []
+    },
+    {
+      "case": "intact-brief-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_answer_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "intact-reply-original",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "intact-reply-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_answer_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "group-brief",
+      "expected": 0,
+      "actual": 0,
+      "reason": "brief_verified",
+      "unmet": []
+    },
+    {
+      "case": "group-full",
+      "expected": 0,
+      "actual": 0,
+      "reason": null,
+      "unmet": []
+    },
+    {
+      "case": "group-disclose",
+      "expected": 0,
+      "actual": 0,
+      "reason": "disclosure_verified",
+      "unmet": []
+    },
+    {
+      "case": "group-explain",
+      "expected": 0,
+      "actual": 0,
+      "reason": "no_pair_difference",
+      "unmet": []
+    },
+    {
+      "case": "group-reply-ordered",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "group-reply-reverse",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "group-reply-aligned",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "group-reply-cross",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_unknown_reference",
+      "unmet": []
+    },
+    {
+      "case": "group-reply-wrong-count",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_count_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "group-reply-missing-retry",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_missing_reference",
+      "unmet": []
+    },
+    {
+      "case": "group-reply-duplicate",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_duplicate_reference",
+      "unmet": []
+    },
+    {
+      "case": "group-reply-free-text",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_unverified_text",
+      "unmet": []
+    },
+    {
+      "case": "group-reply-empty",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_missing_reference",
+      "unmet": []
+    },
+    {
+      "case": "chain-private",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_module_not_approved",
+      "unmet": []
+    },
+    {
+      "case": "chain-parent",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_module_not_approved",
+      "unmet": []
+    },
+    {
+      "case": "chain-both",
+      "expected": 0,
+      "actual": null,
+      "reason": "original_value_residual",
+      "unmet": [
+        "control"
+      ]
+    },
+    {
+      "case": "chain-reply-cited",
+      "expected": 0,
+      "actual": null,
+      "reason": "original_value_residual",
+      "unmet": [
+        "control"
+      ]
+    },
+    {
+      "case": "chain-reply-crlf",
+      "expected": 0,
+      "actual": null,
+      "reason": "original_value_residual",
+      "unmet": [
+        "control"
+      ]
+    },
+    {
+      "case": "chain-reply-swapped",
+      "expected": 1,
+      "actual": null,
+      "reason": "original_value_residual",
+      "unmet": [
+        "control"
+      ]
+    },
+    {
+      "case": "chain-reply-parent",
+      "expected": 1,
+      "actual": null,
+      "reason": "original_value_residual",
+      "unmet": [
+        "control"
+      ]
+    },
+    {
+      "case": "chain-reply-guess",
+      "expected": 3,
+      "actual": null,
+      "reason": "original_value_residual",
+      "unmet": [
+        "control"
+      ]
+    },
+    {
+      "case": "chain-reply-bad",
+      "expected": 2,
+      "actual": null,
+      "reason": "original_value_residual",
+      "unmet": [
+        "control"
+      ]
+    }
+  ]
+}

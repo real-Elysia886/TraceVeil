@@ -274,17 +274,23 @@ class V2204EvidenceAndTimingTests(unittest.TestCase):
         self.assertIsNotNone(matcher._anchor_groups)
         self.assertIn(0, matcher.match_indices(text))
         self.assertIn(1, matcher.match_indices(text))
+        self.assertEqual(matcher.match_indices("HOST.EXAMPLE"), [2])
         self.assertNotIn(3, matcher.match_indices("10.20.30.400"))
         self.assertNotIn(4, matcher.match_indices("2001:db8::1a"))
 
         short_targets = (
             *long_targets,
             _SensitiveTarget("JWT", FindingCategory.SECRET, "substring", 1, 8),
+            _SensitiveTarget("JWT", FindingCategory.SECRET, "substring", 2, 9),
         )
-        fallback = _TargetAutomaton(short_targets)
-        self.assertIsNone(fallback._anchor_groups)
+        separated = _TargetAutomaton(short_targets)
+        self.assertEqual(separated._short_targets["JWT"], [7, 8])
         self.assertEqual(
-            fallback.match_indices(text + " JWT"),
+            len(separated._anchor_groups),
+            len({target.value[:4] for target in long_targets}),
+        )
+        self.assertEqual(
+            separated.match_indices(text + " JWT"),
             [
                 index
                 for index, target in enumerate(short_targets)
@@ -292,6 +298,125 @@ class V2204EvidenceAndTimingTests(unittest.TestCase):
                 or target.strategy != "substring" and _matches_in_text(target, text + " JWT")
             ],
         )
+
+    def test_diverse_prefix_matcher_preserves_duplicate_and_overlapping_ids(self):
+        targets = [
+            _SensitiveTarget(
+                f"{index:04x}-entity-{index}", FindingCategory.REQUEST_ID, "substring", 1, index + 1
+            )
+            for index in range(100)
+        ]
+        targets.extend((
+            _SensitiveTarget("0002-entity-2-long", FindingCategory.REQUEST_ID, "substring", 1, 101),
+            _SensitiveTarget("0002-entity-2", FindingCategory.SECRET, "substring", 1, 102),
+        ))
+        text = "0002-entity-2-long 0063-entity-99 snow 雪"
+        matcher = _TargetAutomaton(targets)
+        expected = [
+            index for index, target in enumerate(targets)
+            if target.strategy == "substring" and target.value in text
+            or target.strategy != "substring" and _matches_in_text(target, text)
+        ]
+        self.assertGreater(len(matcher._anchor_groups), 64)
+        self.assertEqual(matcher.match_indices(text), expected)
+
+    def test_prefix_matcher_preserves_hits_across_search_strategy_boundaries(self):
+        for prefix_count in (64, 65, 512, 513):
+            targets = [
+                _SensitiveTarget(
+                    f"{index % prefix_count:04x}-request-{index:05d}",
+                    FindingCategory.REQUEST_ID,
+                    "substring",
+                    1,
+                    index + 1,
+                )
+                for index in range(prefix_count * 2)
+            ]
+            text = f"{targets[0].value} {targets[-1].value}雪"
+            matcher = _TargetAutomaton(targets)
+            expected = [index for index, target in enumerate(targets) if target.value in text]
+            self.assertEqual(matcher.match_indices(text), expected)
+
+    def test_few_short_targets_keep_long_targets_on_anchor_search(self):
+        targets = [
+            _SensitiveTarget(
+                f"{index:04x}-request-{index:05d}",
+                FindingCategory.REQUEST_ID,
+                "substring",
+                1,
+                index + 1,
+            )
+            for index in range(1000)
+        ]
+        targets.extend(
+            _SensitiveTarget(
+                f"{chr(0x4E00 + index)}{index % 100:02x}",
+                FindingCategory.SECRET,
+                "substring",
+                1,
+                1001 + index,
+            )
+            for index in range(40)
+        )
+        text = "0002-request-2 雪00 一00"
+        matcher = _TargetAutomaton(targets)
+        expected = [
+            index
+            for index, target in enumerate(targets)
+            if target.strategy == "substring" and target.value in text
+            or target.strategy != "substring" and _matches_in_text(target, text)
+        ]
+        self.assertEqual(len(matcher._anchor_groups), 1000)
+        self.assertEqual(len(matcher._short_targets), 40)
+        self.assertEqual(matcher.match_indices(text), expected)
+
+    def test_many_short_targets_keep_overlaps_in_grouped_search(self):
+        targets = [
+            _SensitiveTarget(
+                f"{chr(0x4E00 + index // 100)}{index % 100:02x}",
+                FindingCategory.SECRET,
+                "substring",
+                1,
+                index + 1,
+            )
+            for index in range(130)
+        ]
+        targets.extend((
+            _SensitiveTarget("a", FindingCategory.SECRET, "substring", 1, 131),
+            _SensitiveTarget("ab", FindingCategory.SECRET, "substring", 1, 132),
+            _SensitiveTarget("aba", FindingCategory.SECRET, "substring", 1, 133),
+            _SensitiveTarget("ba", FindingCategory.SECRET, "substring", 1, 134),
+            _SensitiveTarget("雪", FindingCategory.SECRET, "substring", 1, 135),
+            _SensitiveTarget("雪a", FindingCategory.SECRET, "substring", 1, 136),
+            _SensitiveTarget("a雪", FindingCategory.SECRET, "substring", 1, 137),
+            _SensitiveTarget("aba", FindingCategory.SECRET, "substring", 2, 1),
+        ))
+        matcher = _TargetAutomaton(targets)
+        self.assertIsNotNone(matcher._short_first_characters)
+        self.assertEqual(
+            matcher.match_indices("ababa雪ab"),
+            [130, 131, 132, 133, 134, 135, 136, 137],
+        )
+
+    def test_widely_present_short_prefixes_fall_back_to_single_scan(self):
+        for target_count in (512, 513):
+            targets = [
+                _SensitiveTarget(
+                    f"{chr(0x4E00 + index)}x",
+                    FindingCategory.SECRET,
+                    "substring",
+                    1,
+                    index + 1,
+                )
+                for index in range(target_count)
+            ]
+            matcher = _TargetAutomaton(targets)
+            self.assertIsNone(matcher._short_automaton)
+            self.assertEqual(
+                matcher.match_indices(" ".join(target.value for target in targets)),
+                list(range(target_count)),
+            )
+            self.assertEqual(matcher._short_automaton is not None, target_count == 513)
 
     def test_policy_status_only_path_preserves_conflict_checks(self):
         findings = (

@@ -42,6 +42,54 @@ CLEAN_TRACEBACK = (
 
 
 class V20310ServiceTests(unittest.TestCase):
+    def test_unc_identities_removed_from_questions_and_checked_against_final_bytes(self):
+        path = r"\\labstore\builds\Users\demo_user\worker.py"
+        request = json.dumps({"req": "req-active", "status": 504, "file": path})
+        samples = (
+            (InputKind.REQUEST_JSONL, request + '\n{"req":"req-active","event":"TimeoutError","line":42}\n'),
+            (InputKind.PYTHON_TRACEBACK, CLEAN_TRACEBACK.replace("/home/demo_user/shop/client.py", path)),
+            (InputKind.TERMINAL_TEXT, f"status=504 path={path}\n"),
+        )
+        for kind, text in samples:
+            for fmt in EnvelopeFormat:
+                with self.subTest(kind=kind, fmt=fmt):
+                    sources = read_sources([paste_input(text, declared_kind=kind)])
+                    options = {"allowed_basenames": {"worker.py"}}
+                    result = prepare_candidate(
+                        sources, envelope_format=fmt, question=f'Why demo_user on labstore at "{path}"?', **options,
+                    )
+                    self.assertTrue(result.approved, result.report.to_public_json())
+                    payload = result.snapshot.payload_bytes
+                    self.assertEqual(audit_candidate(sources, payload, **options).exit_code, 0)
+                    for part in (b"labstore", b"builds", b"demo_user"):
+                        self.assertNotIn(part, payload)
+                    if kind is not InputKind.TERMINAL_TEXT:
+                        self.assertIn(b'"file":"worker.py"', payload)
+                    for residual in (b"LABSTORE", rb"demo_\u0075ser"):
+                        modified = payload.replace(b"Why", b"Why " + residual)
+                        audited = audit_candidate(sources, modified, **options)
+                        self.assertIs(audited.report.privacy.status, SectionStatus.FAIL)
+                        self.assertEqual(audited.exit_code, 1)
+                        self.assertNotIn("labstore", audited.report.to_public_json().lower())
+                        self.assertNotIn("demo_user", audited.report.to_public_json())
+
+    def test_unc_and_local_frames_with_same_basename_keep_independent_file_ids(self):
+        raw = (
+            "Traceback (most recent call last):\n"
+            '  File "/srv/projects/client.py", line 3, in outer\n'
+            r'  File "\\srv\projects\client.py", line 9, in inner' "\n"
+            "TimeoutError: timed out\n"
+        )
+        sources = read_sources([paste_input(raw, declared_kind=InputKind.PYTHON_TRACEBACK)])
+        result = prepare_candidate(sources, envelope_format=EnvelopeFormat.JSONL, allowed_basenames={"client.py"})
+        self.assertTrue(result.approved, result.report.to_public_json())
+        rows = [json.loads(line) for line in result.snapshot.payload_bytes.splitlines()]
+        self.assertNotEqual(rows[1]["fields"]["file_id"], rows[2]["fields"]["file_id"])
+        rows[2]["fields"]["file_id"] = rows[1]["fields"]["file_id"]
+        merged = "".join(json.dumps(row) + "\n" for row in rows).encode()
+        checked = audit_candidate(sources, merged, allowed_basenames={"client.py"})
+        self.assertIn("traceback_file_identity_merged", checked.report.utility.reason_codes)
+
     def test_request_gateway_with_file_metadata_uses_record_contract(self):
         sources = read_sources([
             paste_input(

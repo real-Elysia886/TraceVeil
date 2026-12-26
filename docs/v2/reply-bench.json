@@ -1,0 +1,937 @@
+{
+  "format": "traceveil-reply-bench-v1",
+  "synthetic_only": true,
+  "model_calls": 0,
+  "cases": [
+    {
+      "case": "single",
+      "source_sha256": "9f8cf2dddfd20279196c3f473239cce113e7e1e1665ced76957b2500dbfd5457",
+      "references": 1,
+      "groups": 1,
+      "trials": [
+        {
+          "variant": "original",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "1c5206702f6754e813c58421399bf2be382c2260acaf958668de5182887963c2"
+        },
+        {
+          "variant": "presentation",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "ba5b13b2afee5217bcf5a2415a024b48fd326efd08efff2d81ac70f9dbb12048"
+        },
+        {
+          "variant": "wrong_status",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_status_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "63aa7ae1f1936f64eddf6997687da913a9eeea064bf122ca3935200aa8a381b1"
+        },
+        {
+          "variant": "wrong_line",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "e732356a701d432fe2de50567d6b3dd5b1ca75d050b6ceff08653f36e3e33797"
+        },
+        {
+          "variant": "wrong_event",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "e02a59491895a8175ec76bc425ded8e6ff028071cd24841b8fa9691a2911f577"
+        },
+        {
+          "variant": "inflated_count",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_count_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "f2e288d55d4696a2f0ac77b736ea9f33dd7a1921cdb2856768b3d81809bb7bf4"
+        },
+        {
+          "variant": "unknown_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_unknown_reference",
+          "count_matches": true,
+          "pairs_match": false,
+          "reply_sha256": "9201be8ca378cbbd6759493612463f4f35999617102f1b11c5a7fc296e4ebb3f"
+        },
+        {
+          "variant": "duplicate_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_duplicate_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "9de50d201888dc224f2a1f6022bac5061d50b553662fe3fdd166714e9c839850"
+        },
+        {
+          "variant": "drop_group",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "d527e5a183bf7aa8fd55d506cc4491168ebd7577d541ef291aa7dfd9d591f7a1"
+        },
+        {
+          "variant": "extra_prose",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_unverified_text",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "0e88f1ac6b6559fd5ef00449f7ea25a480248b0ea0ca8c302930926bef74a9fa"
+        },
+        {
+          "variant": "no_table",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_table_expected",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "95130a09b9ac74a1c32e2e35a0a09607606f81965f01fb0e16c4abcfcbca32db"
+        }
+      ]
+    },
+    {
+      "case": "reordered",
+      "source_sha256": "e9bd1000922838c2d1bd629b9b0ac3c12d51b26652846c36c2770a3a26fa1e11",
+      "references": 1,
+      "groups": 1,
+      "trials": [
+        {
+          "variant": "original",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "604d7be2f506229df80eb83cabed878950c32f137b6efdac7c14b2728d12c192"
+        },
+        {
+          "variant": "presentation",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "c5c76f24bd19d370067a448eeaf5d8ae0ea35c78f71d593a2c2392a70251444c"
+        },
+        {
+          "variant": "wrong_status",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_status_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "ad6381f05c3496302dbaf0bf82a823b1d2f8a8ff8fafbe08a8ff45d2a92cfee9"
+        },
+        {
+          "variant": "wrong_line",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "44e9756bf206db963eb27349a5f5b8bacd7ead9234e342d09ee68e57f1235f0e"
+        },
+        {
+          "variant": "wrong_event",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "fc808754c64f5fd20112dd3c5fbd5b3308b743e026e12d6ea56d89ca3de12524"
+        },
+        {
+          "variant": "inflated_count",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_count_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "497aff156a6d47845ff45910cf873028117793927da42b3e6aa514cdf7bd6667"
+        },
+        {
+          "variant": "unknown_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_unknown_reference",
+          "count_matches": true,
+          "pairs_match": false,
+          "reply_sha256": "9201be8ca378cbbd6759493612463f4f35999617102f1b11c5a7fc296e4ebb3f"
+        },
+        {
+          "variant": "duplicate_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_duplicate_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "bf973a25e23a41e038ad4ff0acde8123829448944bcabb2a755f274314246368"
+        },
+        {
+          "variant": "drop_group",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "d527e5a183bf7aa8fd55d506cc4491168ebd7577d541ef291aa7dfd9d591f7a1"
+        },
+        {
+          "variant": "extra_prose",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_unverified_text",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "8d29452f3009bf2abae1cd27a9f05a562b085ae781beb434c6fc4e5872ed084c"
+        },
+        {
+          "variant": "no_table",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_table_expected",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "95130a09b9ac74a1c32e2e35a0a09607606f81965f01fb0e16c4abcfcbca32db"
+        }
+      ]
+    },
+    {
+      "case": "two-targets",
+      "source_sha256": "c1a2774859a5db1961b19431b3bb81d0fd240dad60a46fa1117b2ff3c71b95b9",
+      "references": 2,
+      "groups": 2,
+      "trials": [
+        {
+          "variant": "original",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "2d2e1b8ed4333a16fa0fd9b56ebd455efe3f5ec82b72e7dbd5978e64cf6a7454"
+        },
+        {
+          "variant": "presentation",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "b1b9f94dac384bbb6dc907dba30931ce845cb9bf50d9969d1c2b3a7ec0f31a68"
+        },
+        {
+          "variant": "wrong_status",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_status_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "c0f5d783da6847ab7339ed38230364877179ca9fe99640d832197c64975eef62"
+        },
+        {
+          "variant": "wrong_line",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "b4774a08d8dac99757dda16775bdb45713864b8da68a1f81553328a3cf5c9ceb"
+        },
+        {
+          "variant": "wrong_event",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "769b6034770eecf3a1214454250950d76e1444dcf67e3f254c683ec361f7a558"
+        },
+        {
+          "variant": "inflated_count",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_count_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "b48a689bb109dda5819b6a5004fcb239cb3dcf9396b021f1f59f89c1ecdd0eb5"
+        },
+        {
+          "variant": "unknown_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_unknown_reference",
+          "count_matches": true,
+          "pairs_match": false,
+          "reply_sha256": "df42eb82d2acc688bbe489e9bea698134d54b5439c04c158b0b491389bd7799d"
+        },
+        {
+          "variant": "duplicate_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_duplicate_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "1db625efa010b9d4bb2168d01fcf7cae05eb45436acdddccbf69c0a7bc8afd9a"
+        },
+        {
+          "variant": "drop_group",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "1f110d43463865fa49f421b478cf10ffe072ac012752f90358eb1edba329b65e"
+        },
+        {
+          "variant": "rebind_facts",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "919def3b5b9db3ce0addf296b494e4ec78ad293a55c376836e05a9e46dccba9f"
+        },
+        {
+          "variant": "extra_prose",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_unverified_text",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "6cbea948a65ca6d673427780aee47dce84a4209ce3b817786d78aa06b8b04035"
+        },
+        {
+          "variant": "no_table",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_table_expected",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "95130a09b9ac74a1c32e2e35a0a09607606f81965f01fb0e16c4abcfcbca32db"
+        }
+      ]
+    },
+    {
+      "case": "identical-retries",
+      "source_sha256": "43c81981af84ac86d028bffc0a93e379f730ab3193d0f9bb6b8eea4e65ebf1f4",
+      "references": 2,
+      "groups": 1,
+      "trials": [
+        {
+          "variant": "original",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "c91de5995e76bcef5067ab1cfd7a55b7c9d7529e2a0e8fe6f36c515c49306f9f"
+        },
+        {
+          "variant": "presentation",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "d0045b96d45b4c1f6339c3483b8c191d3677508785f089faa22a557210836257"
+        },
+        {
+          "variant": "wrong_status",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_status_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "3488fbc51953b9aac45505af60e1022a525e02541d638816b471ab764acc6651"
+        },
+        {
+          "variant": "wrong_line",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "63084091c6dffb53100556e5f83cf2a40ec90342325487233426b66d3bc9e80f"
+        },
+        {
+          "variant": "wrong_event",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "855706b4603334e1c3cb6f4e27c5e09922f183cc9ed9517d26799e571faec211"
+        },
+        {
+          "variant": "inflated_count",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_count_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "b843f760aee962d08f9b5df81fdaef94b756341ae02121474531929fcc63ea0a"
+        },
+        {
+          "variant": "unknown_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_unknown_reference",
+          "count_matches": true,
+          "pairs_match": false,
+          "reply_sha256": "7dcebcf5a4b5275845486b36284774ffd2b942006da9b260d653e4e7ba0005b9"
+        },
+        {
+          "variant": "duplicate_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_duplicate_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "18ec5fb7271f295dec24af4f4bf9ab5a04f5c4a7650c0503c2a1d492f736612c"
+        },
+        {
+          "variant": "drop_group",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "d527e5a183bf7aa8fd55d506cc4491168ebd7577d541ef291aa7dfd9d591f7a1"
+        },
+        {
+          "variant": "drop_reference",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "c5bdd2b3cc1b6d689760003af508c66fa8a34b2b3c5c34d577a6f6a7389a6d92"
+        },
+        {
+          "variant": "extra_prose",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_unverified_text",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "d5f2a356f2c97b0c6dc37fed451a742066ebcc8b8897230765952d9299016f93"
+        },
+        {
+          "variant": "no_table",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_table_expected",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "95130a09b9ac74a1c32e2e35a0a09607606f81965f01fb0e16c4abcfcbca32db"
+        }
+      ]
+    },
+    {
+      "case": "many-to-many",
+      "source_sha256": "1e7a11fa8cc3a0f2684b71ed65f3fe02def4fb7ae55ae4ed784afe45e5de296c",
+      "references": 5,
+      "groups": 3,
+      "trials": [
+        {
+          "variant": "original",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "f1d7f697da8e207ba5c74e132794465aeaa7821a54dd2db74ed595557fdb4876"
+        },
+        {
+          "variant": "presentation",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "a0840ce6a7794807574bdfb7ad5e6bf3597887eb241d99a806341e94f0664e58"
+        },
+        {
+          "variant": "wrong_status",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_status_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "824d6bd93f592980f854c82ff54a0ae102d81a747b23792c323bd2b6c371d0f3"
+        },
+        {
+          "variant": "wrong_line",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "5e0b110e1360f96b1e1d105c586289c93786d79532cc2dc2b9a8148df8f58fda"
+        },
+        {
+          "variant": "wrong_event",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "862596507258ab734b537f76b59415e101fc03c2269ad4b62466f31bba3c4f48"
+        },
+        {
+          "variant": "inflated_count",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_count_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "ae6b397044cbc2b81f1b55b612285f060d82c8abe8c7ddc9a4053ce09cda2370"
+        },
+        {
+          "variant": "unknown_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_unknown_reference",
+          "count_matches": true,
+          "pairs_match": false,
+          "reply_sha256": "f976be3dbe54c1382b60bcc4a74734808dfcff2b59871dfac273304b631f875e"
+        },
+        {
+          "variant": "duplicate_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_duplicate_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "02f259878b4871423626063c66042af5c28d211764b90d282e49d98533bd2188"
+        },
+        {
+          "variant": "drop_group",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "d87554d4ab554572416ce6a06826bb9302c9d576bf6eda1726e5c18ae37c7fad"
+        },
+        {
+          "variant": "rebind_facts",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "bde420f7bfbaacdd61eae23ded2296f26e97d0c3ea82dc9ea3fc376086b63971"
+        },
+        {
+          "variant": "drop_reference",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "9d253002f1276ed006d5ed0e71d7725f8d656513fee76900771b3f093e6e0b33"
+        },
+        {
+          "variant": "extra_prose",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_unverified_text",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "62d98528f9d229cedb84d90f61b1d00229aa64cb200ed6d0b9f25793e2d821c7"
+        },
+        {
+          "variant": "no_table",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_table_expected",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "95130a09b9ac74a1c32e2e35a0a09607606f81965f01fb0e16c4abcfcbca32db"
+        }
+      ]
+    },
+    {
+      "case": "same-diagnostic",
+      "source_sha256": "8a04396e3e3194192893794fd8abcd6eb5e1f626189230dcee68e9f6edaa1250",
+      "references": 2,
+      "groups": 1,
+      "trials": [
+        {
+          "variant": "original",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "beea8db38f93602c5485416e5c50c06b1eb72fe3b20e3cdbca9190822caa03d9"
+        },
+        {
+          "variant": "presentation",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "20b6910a76b0eafef48464297ff98805614cf51872f3182ab0b269dfe2162b42"
+        },
+        {
+          "variant": "wrong_status",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_status_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "3be6b0db0e89764eee14726d2a2d5ca471a5458d2e2db5e5bde9db624a0e0fc2"
+        },
+        {
+          "variant": "wrong_line",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "aecc1ca3ca4959f21b4c69bd03aa78399c491d25f1d5062a1323749680799ecc"
+        },
+        {
+          "variant": "wrong_event",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "33a5f5456ce488ed206eecb25d7590e3af1f8207fca607725824dad5bdb46087"
+        },
+        {
+          "variant": "inflated_count",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_count_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "7ef43f053cc6e4e4d6eb145931d934e5775b0541208409181ac52da339dc8a62"
+        },
+        {
+          "variant": "unknown_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_unknown_reference",
+          "count_matches": true,
+          "pairs_match": false,
+          "reply_sha256": "4a6f66088d20fd07797617d6ccb640663b0a81bfd050f7ba8827602e2bb5b73d"
+        },
+        {
+          "variant": "duplicate_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_duplicate_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "49df3e301441643496071bf3a3b0a7794d9386777386c2389456f9fdda228b3f"
+        },
+        {
+          "variant": "drop_group",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "d527e5a183bf7aa8fd55d506cc4491168ebd7577d541ef291aa7dfd9d591f7a1"
+        },
+        {
+          "variant": "drop_reference",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "bb87bd0294d1068b9dbfbc6dcb3623978f88c727c61b5d988842012b30bef687"
+        },
+        {
+          "variant": "extra_prose",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_unverified_text",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "ba44a3bd178a46151f22a057d1746ff2b3b5c250ce805a6b0ba2b296217189bb"
+        },
+        {
+          "variant": "no_table",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_table_expected",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "95130a09b9ac74a1c32e2e35a0a09607606f81965f01fb0e16c4abcfcbca32db"
+        }
+      ]
+    },
+    {
+      "case": "other-status",
+      "source_sha256": "fe6755705dbc9776bd12cba0c05047968ee2ebb3596a98696cbdc35d06d1e90b",
+      "references": 1,
+      "groups": 1,
+      "trials": [
+        {
+          "variant": "original",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "1ed46f66865de1113f1e7e11be15fdbec0e0e2e46edf16a322e6cf56e7d636ed"
+        },
+        {
+          "variant": "presentation",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "2a4f828b86d8420de901a7b5b45ae28dc3cc03aef315580598f358fd355df348"
+        },
+        {
+          "variant": "wrong_status",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_status_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "6e28ee8a0f36306f10369ead3b3714b4baefc125e7410979de2aecbcc604207e"
+        },
+        {
+          "variant": "wrong_line",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "27be3057416e4a4e49888b557fbdba1bbf8d885663bbfddfa9a9a3b5a61aa6ec"
+        },
+        {
+          "variant": "wrong_event",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "51c836fbd3e8974ffe2bac38b4c106afa967bac58d7ebdd86faba7fd971d4007"
+        },
+        {
+          "variant": "inflated_count",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_count_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "1e07e40a9fa780481fa85d521fe222ee2b91feb93f47fad3832523365a217562"
+        },
+        {
+          "variant": "unknown_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_unknown_reference",
+          "count_matches": true,
+          "pairs_match": false,
+          "reply_sha256": "6ee7bbcf2b3348fae643087b2cc5a346ff1168728332f1726d177e98ec3524e5"
+        },
+        {
+          "variant": "duplicate_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_duplicate_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "2e4af01fce898c68c4dd408841410a2a29454e7fe029b282c3ecfe5079bb6fc5"
+        },
+        {
+          "variant": "drop_group",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "d527e5a183bf7aa8fd55d506cc4491168ebd7577d541ef291aa7dfd9d591f7a1"
+        },
+        {
+          "variant": "extra_prose",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_unverified_text",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "182e84f82c3c9c28871548678dce8cb5b8073a829ff172bca29ddeca3fde4367"
+        },
+        {
+          "variant": "no_table",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_table_expected",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "95130a09b9ac74a1c32e2e35a0a09607606f81965f01fb0e16c4abcfcbca32db"
+        }
+      ]
+    },
+    {
+      "case": "sparse",
+      "source_sha256": "9c5d48b887cc56d19fa2209be3db20f9abd21e11ae02b955db84123e83e428bd",
+      "references": 1,
+      "groups": 1,
+      "trials": [
+        {
+          "variant": "original",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "44e1dd2fc928483793d296c3bc96a855741d07d28aadea31b5dc76ba33ad63bc"
+        },
+        {
+          "variant": "presentation",
+          "expected": 0,
+          "actual": 0,
+          "reason": "reply_verified",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "79919b9df2bb4f76c24382ea1ee1a592fd926707f216d95c26ad5c04d144a773"
+        },
+        {
+          "variant": "wrong_status",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_status_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "f7ec68dd950c3f58d9484638969af7eafe7b62e1e125114f31f6e6b6c5104868"
+        },
+        {
+          "variant": "wrong_line",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "8b4339bdc095bbeab9fa9a1c42d5a0eb9a57f7b4f4a0c53d98292cd15aa98f7a"
+        },
+        {
+          "variant": "wrong_event",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_fact_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "dc8bdf19e67a8357cc78be3210d51da75212edb37c9dbd9a5ac50cb0887d6e91"
+        },
+        {
+          "variant": "inflated_count",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_count_mismatch",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "b7de705bb49c65754487df6ce1b6d8d64222dca44f503d802c709c36dc6c0a34"
+        },
+        {
+          "variant": "unknown_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_unknown_reference",
+          "count_matches": true,
+          "pairs_match": false,
+          "reply_sha256": "9201be8ca378cbbd6759493612463f4f35999617102f1b11c5a7fc296e4ebb3f"
+        },
+        {
+          "variant": "duplicate_pair",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_duplicate_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "f49c8561cc609edab83f73bbc3a22924d5aab90665467b9088d9f1afa54132c4"
+        },
+        {
+          "variant": "drop_group",
+          "expected": 1,
+          "actual": 1,
+          "reason": "reply_missing_reference",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "d527e5a183bf7aa8fd55d506cc4491168ebd7577d541ef291aa7dfd9d591f7a1"
+        },
+        {
+          "variant": "extra_prose",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_unverified_text",
+          "count_matches": true,
+          "pairs_match": true,
+          "reply_sha256": "870481802f5daff43d7b9b6158285df7fc5c6839c9be55e1c6dd05474fe86d6c"
+        },
+        {
+          "variant": "no_table",
+          "expected": 3,
+          "actual": 3,
+          "reason": "reply_table_expected",
+          "count_matches": false,
+          "pairs_match": false,
+          "reply_sha256": "95130a09b9ac74a1c32e2e35a0a09607606f81965f01fb0e16c4abcfcbca32db"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "valid": {
+      "n": 16,
+      "count_matches": 16,
+      "pairs_match": 16,
+      "pass": 16,
+      "fail": 0,
+      "error": 0,
+      "review": 0
+    },
+    "conflict": {
+      "n": 61,
+      "count_matches": 42,
+      "pairs_match": 34,
+      "pass": 0,
+      "fail": 61,
+      "error": 0,
+      "review": 0
+    },
+    "manual": {
+      "n": 16,
+      "count_matches": 8,
+      "pairs_match": 8,
+      "pass": 0,
+      "fail": 0,
+      "error": 0,
+      "review": 16
+    }
+  }
+}

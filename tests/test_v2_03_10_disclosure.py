@@ -41,6 +41,54 @@ def replace_all_aliases(candidate, value):
 
 
 class MinimumDisclosureTests(unittest.TestCase):
+    def test_placeholder_request_ids_never_create_cross_record_evidence(self):
+        sources = make_sources(
+            [{"request_id": "[REDACTED]", "status": 504}],
+            [{"req": "[REDACTED]", "event": "Timeout", "line": 42}],
+        )
+        plan = plan_request_disclosure(sources)
+        self.assertEqual(plan.exit_code, 3)
+        self.assertEqual(plan.reason_codes, ("query_placeholder_request_id", "query_evidence_missing"))
+        self.assertEqual((plan.positions, plan.answers), ((), ()))
+        self.assertNotIn("REDACTED", str(plan.to_public_dict()))
+
+    def test_partial_originals_invalidate_existing_witness_and_never_return_a_subset(self):
+        gateway = {"request_id": "matched-id", "status": 502}
+        app = {"req": "matched-id", "event": "TimeoutError", "line": 42}
+        _, witness = minimal_candidate(make_sources([gateway], [app]), target_status=502)
+        for extra, code, location in (
+            ({"req": "other-id", "status": 502}, "query_unmatched_request", (2, 2)),
+            ({"req": "matched-id", "line": 71}, "query_incomplete_event", (2, 2)),
+            ({"req": "matched-id", "event": "private-event"}, "query_incomplete_event", (2, 2)),
+            ({"req": 9, "status": 502, "event": "Self", "line": 8}, "query_unmatched_request", (2, 2)),
+        ):
+            with self.subTest(extra=extra):
+                sources = make_sources([gateway], [app, extra])
+                plan = plan_request_disclosure(sources, target_status=502)
+                self.assertEqual((plan.answers, plan.positions, plan.fields_by_position), ((), (), ()))
+                for result in (plan, audit_request_disclosure(sources, witness, target_status=502)):
+                    self.assertEqual(result.exit_code, 3)
+                    issue = result.issues[0]
+                    self.assertEqual((issue.code, issue.source, issue.record), (code, *location))
+                    self.assertNotIn('private-event', str(result.to_public_dict()))
+                    self.assertNotIn('other-id', str(result.to_public_dict()))
+
+    def test_coverage_respects_scopes_id_types_and_target_filter(self):
+        sources = read_sources([
+            paste_input(json.dumps(row) + "\n", declared_kind=InputKind.REQUEST_JSONL)
+            for row in ({"req": 8, "status": 504}, {"req": 8, "event": "OK", "line": 3},
+                        {"req": 8, "status": 504}, {"req": "8", "event": "RetryOK", "line": 4},
+                        {"req": 8, "status": 503, "event": "irrelevant"})
+        ])
+        scopes = {1: "a", 2: "a", 3: "b", 4: "b", 5: "c"}
+        plan = plan_request_disclosure(sources, source_scopes=scopes)
+        self.assertEqual(plan.exit_code, 3)
+        self.assertEqual((plan.issues[0].code, plan.issues[0].source), ("query_unmatched_request", 3))
+        scopes[3] = "a"
+        corrected, witness = minimal_candidate(sources, scopes=scopes)
+        self.assertEqual(corrected.answer_count, 2)
+        self.assertEqual(audit_request_disclosure(sources, witness, source_scopes=scopes).exit_code, 0)
+
     def test_selected_status_controls_both_original_and_candidate_answers(self):
         sources = make_sources(
             [{"request_id": "req-a", "status": 504}, {"request_id": "req-b", "status": 502}],
@@ -49,7 +97,7 @@ class MinimumDisclosureTests(unittest.TestCase):
         plan, candidate = minimal_candidate(sources, target_status=502)
         self.assertEqual(plan.positions, ((1, 2), (2, 2)))
         self.assertEqual(plan.answers, (((1, 2), (2, 2), "Reset", 9),))
-        checked = audit_request_disclosure(sources, candidate, target_status=502, max_correlation_pairs=1)
+        checked = audit_request_disclosure(sources, candidate, target_status=502, max_correlation_pairs=2)
         self.assertIs(checked.status, SectionStatus.PASS)
         changed = candidate.replace(b'"status":502', b'"status":504')
         failed = audit_request_disclosure(sources, changed, target_status=502)
@@ -81,10 +129,10 @@ class MinimumDisclosureTests(unittest.TestCase):
         scopes = {1: "team-a", 2: "team-a", 3: "team-b", 4: "team-b"}
         plan, candidate = minimal_candidate(sources, scopes=scopes)
         self.assertEqual(plan.answer_count, 2)
-        checked = audit_request_disclosure(sources, candidate, source_scopes=scopes, max_correlation_pairs=2)
+        checked = audit_request_disclosure(sources, candidate, source_scopes=scopes, max_correlation_pairs=4)
         self.assertIs(checked.status, SectionStatus.PASS)
         merged = replace_all_aliases(candidate, "merged-alias")
-        failed = audit_request_disclosure(sources, merged, source_scopes=scopes, max_correlation_pairs=2)
+        failed = audit_request_disclosure(sources, merged, source_scopes=scopes, max_correlation_pairs=4)
         self.assertIs(failed.status, SectionStatus.FAIL)
         self.assertEqual(failed.candidate_answer_count, 4)
         self.assertIn("correlation_pair_limit_exceeded", failed.reason_codes)
@@ -95,8 +143,8 @@ class MinimumDisclosureTests(unittest.TestCase):
         row = {"request_id": "req-a", "status": 504, "event": "Reset", "line": 10}
         sources = make_sources([row, row], [row])
         plan, candidate = minimal_candidate(sources)
-        self.assertEqual(plan.answer_count, 4)
-        self.assertTrue(all(gateway[0] != app[0] for gateway, app, _, _ in plan.answers))
+        self.assertEqual(plan.answer_count, 6)
+        self.assertTrue(all(gateway != app for gateway, app, _, _ in plan.answers))
         self.assertEqual(plan.field_map[1, 1], {"request", "status", "event", "line"})
         self.assertIs(audit_request_disclosure(sources, candidate).status, SectionStatus.PASS)
         blocked = plan_request_disclosure(sources, max_correlation_pairs=3)
@@ -105,6 +153,52 @@ class MinimumDisclosureTests(unittest.TestCase):
         self.assertEqual((blocked.positions, blocked.answers), ((), ()))
         with self.assertRaises(ContractError):
             render_request_disclosure(project_sources(sources), blocked)
+
+    def test_single_source_distinct_records_join_but_a_record_does_not_join_itself(self):
+        def source(rows):
+            text = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
+            return read_sources([paste_input(text, declared_kind=InputKind.REQUEST_JSONL)])
+
+        combined = {"request_id": "same-key", "status": 504, "event": "Self", "line": 1}
+        only_self = source([combined])
+        self.assertIs(plan_request_disclosure(only_self).status, SectionStatus.REVIEW)
+
+        two_rows = source([
+            {"request_id": "same-key", "status": 504},
+            {"req": "same-key", "event": "Different", "line": 2},
+        ])
+        plan = plan_request_disclosure(two_rows)
+        self.assertIs(plan.status, SectionStatus.PASS)
+        self.assertEqual(plan.answers, (((1, 1), (1, 2), "Different", 2),))
+        projection = project_sources(two_rows, profile="request")
+        candidate = render_request_disclosure(projection, plan).payload_bytes
+        self.assertIs(audit_request_disclosure(two_rows, candidate).status, SectionStatus.PASS)
+
+    def test_pair_limit_is_shared_by_original_and_candidate_results(self):
+        gateways = [{"request_id": "dense", "status": 504}] * 200
+        apps = [{"req": "dense", "event": "Retry", "line": 22}] * 200
+        sources = make_sources(gateways, apps)
+        plan = plan_request_disclosure(sources)
+        self.assertIs(plan.status, SectionStatus.REVIEW)
+        self.assertIn("correlation_pair_limit_exceeded", plan.reason_codes)
+        self.assertEqual((plan.positions, plan.answers), ((), ()))
+
+        within_budget = make_sources(
+            [{"request_id": "dense", "status": 504}] * 100,
+            [{"req": "dense", "event": "Retry", "line": 22}] * 100,
+        )
+        allowed = plan_request_disclosure(within_budget)
+        self.assertIs(allowed.status, SectionStatus.PASS)
+        self.assertEqual(allowed.answer_count * 2, 20_000)
+
+        over_budget = make_sources(
+            [{"request_id": "dense", "status": 504}] * 251,
+            [{"req": "dense", "event": "Retry", "line": 22}] * 200,
+        )
+        blocked = plan_request_disclosure(over_budget)
+        self.assertIs(blocked.status, SectionStatus.REVIEW)
+        self.assertIn("correlation_pair_limit_exceeded", blocked.reason_codes)
+        self.assertEqual((blocked.positions, blocked.answers), ((), ()))
 
     def test_duplicate_join_answers_and_endpoint_union(self):
         sources = make_sources(

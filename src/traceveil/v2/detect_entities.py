@@ -22,6 +22,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+from collections.abc import Iterator
 from typing import Any, Collection, Mapping
 import uuid
 
@@ -62,6 +63,24 @@ _WIN_PATH_BARE_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?P<path>[A-Za-z]:(?:\\\\|\\)[^\s\"'<>|*?:,;)}\]]+)"
 )
 
+# Require a server and share, with consistent literal or JSON-escaped
+# separators. A doubled backslash on its own is often just an escape.
+_UNC_HOST = r"[\w-]+(?:\.[\w-]+)*"
+_UNC_ROOT = (
+    rf"(?:\\{{2}}(?:\?\\(?i:UNC)\\)?{_UNC_HOST}\\|"
+    rf"\\{{4}}(?:\?\\{{2}}(?i:UNC)\\{{2}})?{_UNC_HOST}\\{{2}})"
+    r"""(?=[^\\/\s"'<>|*?:,;)}\]])"""
+)
+_UNC_PATH_QUOTED_RE = re.compile(
+    rf'''(?P<q>["'])(?P<path>{_UNC_ROOT}[^"'\r\n<>|*?:]+)(?P=q)'''
+)
+_UNC_PATH_BARE_RE = re.compile(
+    rf'''(?<![\w\\])(?P<path>{_UNC_ROOT}[^\s"'<>|*?:,;)}}\]]+)'''
+)
+_USER_SEGMENT_RE = re.compile(
+    r"(?:/(?:home|Users)/|[A-Za-z]:(?:\\\\|\\)Users(?:\\\\|\\))([^/\\\s\"'<>|]+)"
+)
+
 # POSIX path (quoted with spaces or bare starting at known root segments).
 _POSIX_ROOTS = (
     "home|Users|root|var|opt|srv|etc|tmp|mnt|media|workspace|workspaces|app|apps|src|data|private"
@@ -78,8 +97,10 @@ def _compile_path_scanner() -> re.Pattern[str]:
     patterns = (
         _WIN_PATH_QUOTED_RE,
         _POSIX_PATH_QUOTED_RE,
+        _UNC_PATH_QUOTED_RE,
         _WIN_PATH_BARE_RE,
         _POSIX_PATH_BARE_RE,
+        _UNC_PATH_BARE_RE,
     )
     branches = []
     for index, pattern in enumerate(patterns):
@@ -135,8 +156,7 @@ def is_placeholder_value(value: Any, ignore_values: Collection[Any] = ()) -> boo
         stripped = value.strip().lower()
         if not stripped or stripped in _EMPTY_PLACEHOLDERS:
             return True
-        # uuid.UUID only strips these wrappers, none of which contain a zero.
-        # Every accepted nil UUID therefore contains exactly 32 zero digits.
+        # uuid.UUID handles braces and URN wrappers, none of which contain a zero.
         if len(stripped) >= 32 and stripped.count("0") == 32:
             try:
                 if uuid.UUID(stripped).int == 0:
@@ -144,6 +164,41 @@ def is_placeholder_value(value: Any, ignore_values: Collection[Any] = ()) -> boo
             except ValueError:
                 pass
     return False
+
+
+def is_request_identifier(value: Any) -> bool:
+    """Only exact integers and non-placeholder strings can link two records.
+
+    Never normalize real identifiers. Whitespace and case matter for equality,
+    and the integer 0 must stay distinct from the string "0" and from False.
+    """
+    return type(value) is int or (type(value) is str and not is_placeholder_value(value))
+
+
+def canonical_file_path(path_text: str) -> str:
+    """Keep the UNC root distinct from a single-root POSIX path."""
+    if path_text.startswith("\\\\"):
+        tail = path_text.lstrip("\\").replace("\\\\", "/").replace("\\", "/")
+        if tail[:6].lower() == "?/unc/":
+            tail = tail[6:]
+        return "//" + tail
+    return path_text.replace("\\\\", "/").replace("\\", "/")
+
+
+def path_identities(path: str) -> Iterator[tuple[str, FindingCategory]]:
+    """Extract identities still meaningful when copied without their path."""
+    if path.startswith("\\\\"):
+        host, _, rest = canonical_file_path(path)[2:].partition("/")
+        if re.fullmatch(_UNC_HOST, host):
+            yield host, FindingCategory.HOST
+        # The Users directory can be the share itself, or below the share.
+        folders = rest.split("/")[:-1]
+        for index, name in enumerate(folders[:-1]):
+            if name.lower() in {"users", "home"} and folders[index + 1]:
+                yield folders[index + 1], FindingCategory.USER_IDENTITY
+        return
+    for match in _USER_SEGMENT_RE.finditer(path):
+        yield match[1], FindingCategory.USER_IDENTITY
 
 
 def split_path_components(path_text: str) -> tuple[int, str, str]:
@@ -158,7 +213,10 @@ def split_path_components(path_text: str) -> tuple[int, str, str]:
         return 0, path_text, path_text
     split_at = sep_idx + 1
     basename = path_text[split_at:]
-    canonical = path_text.replace("\\\\", "/").replace("\\", "/")
+    canonical = canonical_file_path(path_text)
+    if path_text.startswith("\\\\") and canonical.count("/") == 3:
+        # The share itself is never a filename, even if allowlisted.
+        return len(path_text), canonical, ""
     return split_at, canonical, basename
 
 
@@ -190,7 +248,7 @@ def _path_hits(
     """Split each path once, keeping offsets in the original text for policy checks."""
     hits: list[_EntityHit] = []
     spans: list[tuple[int, int]] = []
-    if "/" not in text and ":\\" not in text:
+    if not any(marker in text for marker in ("/", ":\\", "\\\\")):
         return hits, spans
     registry = file_registry if file_registry is not None else _FileIdentityRegistry()
     allowed = allowed_basenames if isinstance(allowed_basenames, (set, frozenset)) else set(allowed_basenames)
@@ -297,7 +355,7 @@ def detect_entities_in_text(
     # structural characters. Explicit request/user/host fields are handled by
     # detect_entities_in_record after this raw-text scan, so this guard cannot
     # suppress structured-field findings.
-    if not any(char in text for char in ("/", "@", ".", ":")):
+    if not any(char in text for char in ("/", "@", ".", ":", "\\\\")):
         return ()
 
     raw_hits, path_spans = _path_hits(text, allowed_basenames, file_registry)
@@ -447,7 +505,11 @@ def detect_entities_in_record(
         if type(file_value) is str and file_value:
             file_span = _locate_json_field_value_span(raw_line, "file", file_value)
             if file_span is not None:
-                paths, _ = _path_hits(file_value, allowed_basenames, file_registry, offset=file_span[0])
+                # Positions refer to the raw JSON, including escape sequences.
+                start, end = file_span
+                paths, _ = _path_hits(
+                    raw_line[start - 1:end + 1], allowed_basenames, file_registry, offset=start - 1,
+                )
                 text_findings = _entity_findings(paths, raw_line, source, record, line or 1)
     else:
         text_findings = list(

@@ -1,0 +1,938 @@
+{
+  "cases": [
+    {
+      "case": "single",
+      "distinct_canaries": 3,
+      "expected_answers": 1,
+      "http_status": 504,
+      "input_bytes": 153,
+      "input_sha256": "9f8cf2dddfd20279196c3f473239cce113e7e1e1665ced76957b2500dbfd5457",
+      "results": {
+        "blanket": {
+          "answer_count": 1,
+          "bytes": 83,
+          "data_fields": 5,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "brief": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 372,
+          "data_fields": null,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "disclose": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 447,
+          "data_fields": 5,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_configured": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 131,
+          "data_fields": 7,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_default": {
+          "answer_count": 1,
+          "bytes": 135,
+          "data_fields": 7,
+          "exact": true,
+          "residual_values": 1,
+          "same_count": true,
+          "status": "measured"
+        },
+        "per_file": {
+          "answer_count": 1,
+          "bytes": 79,
+          "data_fields": 5,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "shared": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 79,
+          "data_fields": 5,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        }
+      }
+    },
+    {
+      "case": "reordered",
+      "distinct_canaries": 5,
+      "expected_answers": 1,
+      "http_status": 504,
+      "input_bytes": 301,
+      "input_sha256": "e9bd1000922838c2d1bd629b9b0ac3c12d51b26652846c36c2770a3a26fa1e11",
+      "results": {
+        "blanket": {
+          "answer_count": 2,
+          "bytes": 161,
+          "data_fields": 10,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": false,
+          "status": "measured"
+        },
+        "brief": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 372,
+          "data_fields": null,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "disclose": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 447,
+          "data_fields": 5,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_configured": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 257,
+          "data_fields": 14,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_default": {
+          "answer_count": 1,
+          "bytes": 265,
+          "data_fields": 14,
+          "exact": true,
+          "residual_values": 2,
+          "same_count": true,
+          "status": "measured"
+        },
+        "per_file": {
+          "answer_count": 1,
+          "bytes": 153,
+          "data_fields": 10,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "shared": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 153,
+          "data_fields": 10,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        }
+      }
+    },
+    {
+      "case": "two-targets",
+      "distinct_canaries": 7,
+      "expected_answers": 2,
+      "http_status": 504,
+      "input_bytes": 457,
+      "input_sha256": "c1a2774859a5db1961b19431b3bb81d0fd240dad60a46fa1117b2ff3c71b95b9",
+      "results": {
+        "blanket": {
+          "answer_count": 6,
+          "bytes": 247,
+          "data_fields": 15,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": false,
+          "status": "measured"
+        },
+        "brief": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 413,
+          "data_fields": null,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "disclose": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 796,
+          "data_fields": 10,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_configured": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 391,
+          "data_fields": 21,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_default": {
+          "answer_count": 2,
+          "bytes": 403,
+          "data_fields": 21,
+          "exact": true,
+          "residual_values": 3,
+          "same_count": true,
+          "status": "measured"
+        },
+        "per_file": {
+          "answer_count": 2,
+          "bytes": 235,
+          "data_fields": 15,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "shared": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 235,
+          "data_fields": 15,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        }
+      }
+    },
+    {
+      "case": "identical-retries",
+      "distinct_canaries": 5,
+      "expected_answers": 2,
+      "http_status": 504,
+      "input_bytes": 378,
+      "input_sha256": "43c81981af84ac86d028bffc0a93e379f730ab3193d0f9bb6b8eea4e65ebf1f4",
+      "results": {
+        "blanket": {
+          "answer_count": 4,
+          "bytes": 196,
+          "data_fields": 12,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": false,
+          "status": "measured"
+        },
+        "brief": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 410,
+          "data_fields": null,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "disclose": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 612,
+          "data_fields": 7,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_configured": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 319,
+          "data_fields": 17,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_default": {
+          "answer_count": 2,
+          "bytes": 329,
+          "data_fields": 17,
+          "exact": true,
+          "residual_values": 2,
+          "same_count": true,
+          "status": "measured"
+        },
+        "per_file": {
+          "answer_count": 2,
+          "bytes": 186,
+          "data_fields": 12,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "shared": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 186,
+          "data_fields": 12,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        }
+      }
+    },
+    {
+      "case": "many-to-many",
+      "distinct_canaries": 5,
+      "expected_answers": 5,
+      "http_status": 504,
+      "input_bytes": 461,
+      "input_sha256": "1e7a11fa8cc3a0f2684b71ed65f3fe02def4fb7ae55ae4ed784afe45e5de296c",
+      "results": {
+        "blanket": {
+          "answer_count": 9,
+          "bytes": 251,
+          "data_fields": 15,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": false,
+          "status": "measured"
+        },
+        "brief": {
+          "answer_count": 5,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 525,
+          "data_fields": null,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "disclose": {
+          "answer_count": 5,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 1141,
+          "data_fields": 15,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_configured": {
+          "answer_count": 5,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 395,
+          "data_fields": 21,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_default": {
+          "answer_count": 5,
+          "bytes": 407,
+          "data_fields": 21,
+          "exact": true,
+          "residual_values": 2,
+          "same_count": true,
+          "status": "measured"
+        },
+        "per_file": {
+          "answer_count": 5,
+          "bytes": 239,
+          "data_fields": 15,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "shared": {
+          "answer_count": 5,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 239,
+          "data_fields": 15,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        }
+      }
+    },
+    {
+      "case": "same-diagnostic",
+      "distinct_canaries": 5,
+      "expected_answers": 2,
+      "http_status": 504,
+      "input_bytes": 306,
+      "input_sha256": "8a04396e3e3194192893794fd8abcd6eb5e1f626189230dcee68e9f6edaa1250",
+      "results": {
+        "blanket": {
+          "answer_count": 4,
+          "bytes": 166,
+          "data_fields": 10,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": false,
+          "status": "measured"
+        },
+        "brief": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 410,
+          "data_fields": null,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "disclose": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 793,
+          "data_fields": 10,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_configured": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 262,
+          "data_fields": 14,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_default": {
+          "answer_count": 2,
+          "bytes": 270,
+          "data_fields": 14,
+          "exact": true,
+          "residual_values": 2,
+          "same_count": true,
+          "status": "measured"
+        },
+        "per_file": {
+          "answer_count": 2,
+          "bytes": 158,
+          "data_fields": 10,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "shared": {
+          "answer_count": 2,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 158,
+          "data_fields": 10,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        }
+      }
+    },
+    {
+      "case": "other-status",
+      "distinct_canaries": 7,
+      "expected_answers": 1,
+      "http_status": 502,
+      "input_bytes": 457,
+      "input_sha256": "fe6755705dbc9776bd12cba0c05047968ee2ebb3596a98696cbdc35d06d1e90b",
+      "results": {
+        "blanket": {
+          "answer_count": 3,
+          "bytes": 247,
+          "data_fields": 15,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": false,
+          "status": "measured"
+        },
+        "brief": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 367,
+          "data_fields": null,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "disclose": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 442,
+          "data_fields": 5,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_configured": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 391,
+          "data_fields": 21,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_default": {
+          "answer_count": 1,
+          "bytes": 403,
+          "data_fields": 21,
+          "exact": true,
+          "residual_values": 3,
+          "same_count": true,
+          "status": "measured"
+        },
+        "per_file": {
+          "answer_count": 1,
+          "bytes": 235,
+          "data_fields": 15,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "shared": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 3,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 235,
+          "data_fields": 15,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        }
+      }
+    },
+    {
+      "case": "sparse",
+      "distinct_canaries": 5,
+      "expected_answers": 1,
+      "http_status": 504,
+      "input_bytes": 4741,
+      "input_sha256": "9c5d48b887cc56d19fa2209be3db20f9abd21e11ae02b955db84123e83e428bd",
+      "results": {
+        "blanket": {
+          "answer_count": 32,
+          "bytes": 2501,
+          "data_fields": 160,
+          "exact": false,
+          "residual_values": 0,
+          "same_count": false,
+          "status": "measured"
+        },
+        "brief": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 373,
+          "data_fields": null,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "disclose": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "valid": 0
+          },
+          "bytes": 448,
+          "data_fields": 5,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_configured": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 4037,
+          "data_fields": 224,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "logveil_default": {
+          "answer_count": 1,
+          "bytes": 4165,
+          "data_fields": 224,
+          "exact": true,
+          "residual_values": 2,
+          "same_count": true,
+          "status": "measured"
+        },
+        "per_file": {
+          "answer_count": 1,
+          "bytes": 2373,
+          "data_fields": 160,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        },
+        "shared": {
+          "answer_count": 1,
+          "audit_exits": {
+            "drop": 1,
+            "extra": 1,
+            "line": 1,
+            "pair": 1,
+            "valid": 0
+          },
+          "bytes": 2373,
+          "data_fields": 160,
+          "exact": true,
+          "residual_values": 0,
+          "same_count": true,
+          "status": "measured"
+        }
+      }
+    }
+  ],
+  "format": "traceveil-handoff-benchmark-v1",
+  "logveil": {
+    "configured_rules": {
+      "extra_patterns": {
+        "REQUEST": "\\bSYN-REQ-[A-Z][0-9]{4}\\b"
+      }
+    },
+    "matched_source_revision": "c3617a1d2b0b77954772ae0b474b15edaa29a692",
+    "normalized_python_digest": "a6490bfd115b71a399b1089992c6ffedf5421c0bad90ab4282b0891e092dacdb",
+    "one_process_per_case": true,
+    "status": "measured",
+    "version": "1.0.0"
+  },
+  "split": "public-dev",
+  "summary": {
+    "blanket": {
+      "blocked": 0,
+      "cases": 8,
+      "data_fields": 242,
+      "exact": 1,
+      "exact_without_residual": 1,
+      "measured": 8,
+      "same_count_wrong_answer": 0,
+      "total_bytes": 3852,
+      "unscorable": 0,
+      "with_residual": 0
+    },
+    "brief": {
+      "audit": {
+        "detected": 32,
+        "error": 0,
+        "false_accept": 0,
+        "pair_total": 8,
+        "review": 0,
+        "tampered_total": 32,
+        "valid_pass": 8,
+        "valid_total": 8
+      },
+      "blocked": 0,
+      "cases": 8,
+      "data_fields": null,
+      "exact": 8,
+      "exact_without_residual": 8,
+      "measured": 8,
+      "same_count_wrong_answer": 0,
+      "total_bytes": 3242,
+      "unscorable": 0,
+      "with_residual": 0
+    },
+    "disclose": {
+      "audit": {
+        "detected": 27,
+        "error": 0,
+        "false_accept": 0,
+        "pair_total": 3,
+        "review": 0,
+        "tampered_total": 27,
+        "valid_pass": 8,
+        "valid_total": 8
+      },
+      "blocked": 0,
+      "cases": 8,
+      "data_fields": 62,
+      "exact": 8,
+      "exact_without_residual": 8,
+      "measured": 8,
+      "same_count_wrong_answer": 0,
+      "total_bytes": 5126,
+      "unscorable": 0,
+      "with_residual": 0
+    },
+    "logveil_configured": {
+      "audit": {
+        "detected": 22,
+        "error": 0,
+        "false_accept": 0,
+        "pair_total": 3,
+        "review": 5,
+        "tampered_total": 27,
+        "valid_pass": 8,
+        "valid_total": 8
+      },
+      "blocked": 0,
+      "cases": 8,
+      "data_fields": 339,
+      "exact": 8,
+      "exact_without_residual": 8,
+      "measured": 8,
+      "same_count_wrong_answer": 0,
+      "total_bytes": 6183,
+      "unscorable": 0,
+      "with_residual": 0
+    },
+    "logveil_default": {
+      "blocked": 0,
+      "cases": 8,
+      "data_fields": 339,
+      "exact": 8,
+      "exact_without_residual": 0,
+      "measured": 8,
+      "same_count_wrong_answer": 0,
+      "total_bytes": 6377,
+      "unscorable": 0,
+      "with_residual": 8
+    },
+    "per_file": {
+      "blocked": 0,
+      "cases": 8,
+      "data_fields": 242,
+      "exact": 4,
+      "exact_without_residual": 4,
+      "measured": 8,
+      "same_count_wrong_answer": 4,
+      "total_bytes": 3658,
+      "unscorable": 0,
+      "with_residual": 0
+    },
+    "shared": {
+      "audit": {
+        "detected": 22,
+        "error": 0,
+        "false_accept": 0,
+        "pair_total": 3,
+        "review": 5,
+        "tampered_total": 27,
+        "valid_pass": 8,
+        "valid_total": 8
+      },
+      "blocked": 0,
+      "cases": 8,
+      "data_fields": 242,
+      "exact": 8,
+      "exact_without_residual": 8,
+      "measured": 8,
+      "same_count_wrong_answer": 0,
+      "total_bytes": 3658,
+      "unscorable": 0,
+      "with_residual": 0
+    }
+  },
+  "synthetic": true
+}

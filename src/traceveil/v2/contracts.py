@@ -665,6 +665,21 @@ class Source:
         }
 
 
+_UNICODE_LINE_BREAK = re.compile(r'[\v\f\x1c-\x1e\x85\u2028\u2029]')
+
+
+def physical_lines(text: str, *, keepends: bool = False) -> list[str]:
+    """Use only LF, CRLF and CR, just like the byte counts in ingestion.
+
+    U+0085, U+2028 and U+2029 are legal within JSON strings. The other
+    separators recognized by str.splitlines are not physical boundaries
+    either. Preserve them for the format parser to accept or reject.
+    """
+    if _UNICODE_LINE_BREAK.search(text) is None:
+        return text.splitlines(keepends=keepends)
+    return [line.decode('utf-8') for line in text.encode('utf-8').splitlines(keepends=keepends)]
+
+
 def infer_source_profile(sources: Sequence[Source]) -> str:
     if not sources:
         return "mixed"

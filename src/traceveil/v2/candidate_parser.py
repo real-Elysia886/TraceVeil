@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from .contracts import (
+    physical_lines,
     ALLOWED_RECORD_FIELDS,
     MAX_CANDIDATE_BYTES,
     MAX_SOURCES,
@@ -30,6 +31,7 @@ from .contracts import (
     RecordKind,
     SectionStatus,
 )
+from .detect_entities import is_request_identifier
 
 _FENCE_OPEN_RE = re.compile(r"^(`{3,})([A-Za-z0-9_-]*)$")
 _FENCE_CLOSE_RE = re.compile(r"^(`{3,})$")
@@ -498,7 +500,7 @@ def _parse_native_candidate(
         frozen_header = _freeze_value(header)
         title = None
         if envelope is EnvelopeFormat.MARKDOWN:
-            title = next((ln for ln in raw_text.splitlines() if ln.startswith(_DECLARED_HEADING_PREFIX)), None)
+            title = next((ln for ln in physical_lines(raw_text) if ln.startswith(_DECLARED_HEADING_PREFIX)), None)
         issues.extend(_header_issues(header, line, title))
         for line, text in lines[1:]:
             record = _native_record(text, line, issues)
@@ -630,11 +632,11 @@ def _external_request_fields(
         request, *others = aliases
         if any(type(item) is not type(request) or item != request for item in others):
             issues.append(_external_issue("ambiguous_external_request_field"))
-        if type(request) in (str, int) and request != "":
+        if is_request_identifier(request):
             fields["request"] = request
         else:
             issues.append(_external_issue("invalid_external_field"))
-        if any(type(item) not in (str, int) or item == "" for item in others):
+        if any(not is_request_identifier(item) for item in others):
             issues.append(_external_issue("invalid_external_field"))
 
     # Keep vendor metadata in the raw text for privacy checks. Only mapped
@@ -771,7 +773,7 @@ def _external_rows_from_jsonl(
     expected_positions: Sequence[tuple[int, int]] | None,
 ) -> tuple[list[tuple[int, int, Mapping[str, Any], int, str]], list[IssueRef], str | None]:
     raw_objects: list[tuple[int, dict[str, Any], str]] = []
-    for line_number, line_with_end in enumerate(text.splitlines(keepends=True), start=1):
+    for line_number, line_with_end in enumerate(physical_lines(text, keepends=True), start=1):
         line = line_with_end.rstrip("\r\n")
         if not line.strip():
             continue
@@ -938,14 +940,14 @@ def _parse_mapped_candidate(
                 return review("unsupported_version")
             if marker or mapping == "external-bundle-v1":
                 return error(exc.code)
-            if not all(line.lstrip().startswith("{") for line in text.splitlines() if line.strip()):
+            if not all(line.lstrip().startswith("{") for line in physical_lines(text) if line.strip()):
                 return None
 
     if type(document) is dict:
         declarations, unsupported = _bundle_declarations(document)
         bundle = any(name.startswith("external-bundle-") for name in declarations)
         if mapping == "external-jsonl-v1":
-            if (bundle or type(document.get("sources")) is list) and len(text.strip().splitlines()) == 1:
+            if (bundle or type(document.get("sources")) is list) and len(physical_lines(text.strip())) == 1:
                 return review()
         elif unsupported:
             return review("unsupported_version")

@@ -195,7 +195,7 @@ def run_preflight_check(
 
     # 4. Relative Markdown links check.
     _INTERNAL_DOCS = frozenset({"launcher.zh-CN.md", "dual.zh-CN.md", "start.zh-CN.md"})
-    md_targets = [root / "README.md"]
+    md_targets = [root / "README.md", root / "ROADMAP.md"]
     docs_v2 = root / "docs/v2"
     if docs_v2.is_dir():
         md_targets.extend(

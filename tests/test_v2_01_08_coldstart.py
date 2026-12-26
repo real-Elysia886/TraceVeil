@@ -15,6 +15,8 @@ from tools.coldstart import (
     verify_clean_copy,
 )
 from tools.manifest import scan_public_manifest
+from tools.final_acceptance import REQUIRED_DELIVERY_ARTIFACTS
+from tools.preflight_check import run_preflight_check
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -47,6 +49,17 @@ class V20108ColdStartTests(unittest.TestCase):
             ):
                 self.assertTrue((copy_dir / doc).is_file(), doc)
 
+            # A passing demo alone used to hide missing imports, fixtures and guides.
+            for rel in (*REQUIRED_DELIVERY_ARTIFACTS, ".github/workflows/ci.yml", "traceveil_review_tests.py",
+                        "tests/provenance_test_support.py", "examples/maintainer_integration/prepare_bug_report.py",
+                        "examples/downstream_ci/ci_gate.py", "examples/downstream_ci/downstream-ci-snippet.yml",
+                        "docs/v2/defense-3min-script.zh-CN.md", "docs/v2/reproduction-receipt-template.zh-CN.md",
+                        "docs/v2/reuse-followup-template.zh-CN.md", "docs/v2/issue-template-snippet.md",
+                        "docs/v2/classroom-10min-lab.zh-CN.md"):
+                self.assertTrue((copy_dir / rel).is_file(), rel)
+            local = {it["check_id"]: it["status"] for it in run_preflight_check(copy_dir)["items"]}
+            self.assertEqual(local["local_entrypoints"], "pass")
+            self.assertEqual(local["markdown_links"], "pass")
             report = verify_clean_copy(copy_dir)
             self.assertEqual(report["format"], "traceveil-coldstart-v1")
             self.assertTrue(report["passed"], json.dumps(report, indent=2))

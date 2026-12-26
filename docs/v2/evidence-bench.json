@@ -1,0 +1,515 @@
+{
+  "format": "traceveil-evidence-bench-v1",
+  "synthetic_only": true,
+  "model_calls": 0,
+  "cases_sha256": "fda1ed5ad1b01f35878bf44818a27d88a2734c405005d1bb32f988a86f905768",
+  "summary": {
+    "cases": 71,
+    "mismatches": 0,
+    "false_pass": 0,
+    "false_block": 0,
+    "pass": 12,
+    "fail": 12,
+    "error": 1,
+    "review": 46
+  },
+  "trials": [
+    {
+      "case": "dash-prepare",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "dash-disclose",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "dash-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "dash-audit-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "dash-audit-reply",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "space-prepare",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "space-disclose",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "space-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "space-audit-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "space-audit-reply",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "removed-prepare",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "removed-disclose",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "removed-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "removed-audit-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "removed-audit-reply",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "redacted-prepare",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "redacted-disclose",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "redacted-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "redacted-audit-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "redacted-audit-reply",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "nil-prepare",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "nil-disclose",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "nil-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "nil-audit-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "nil-audit-reply",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "na-prepare",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "na-disclose",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "na-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "na-audit-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "na-audit-reply",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "null-prepare",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "null-disclose",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "null-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "null-audit-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "null-audit-reply",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "none-prepare",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "none-disclose",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "query_placeholder_request_id"
+    },
+    {
+      "case": "none-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "none-audit-brief",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "none-audit-reply",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "alias-dash-audit-prepare",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "missing_candidate_request_id"
+    },
+    {
+      "case": "alias-dash-audit-disclose",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "witness_request_id_missing"
+    },
+    {
+      "case": "alias-space-audit-prepare",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "missing_candidate_request_id"
+    },
+    {
+      "case": "alias-space-audit-disclose",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "witness_request_id_missing"
+    },
+    {
+      "case": "alias-removed-audit-prepare",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "missing_candidate_request_id"
+    },
+    {
+      "case": "alias-removed-audit-disclose",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "witness_request_id_missing"
+    },
+    {
+      "case": "alias-valid-audit-prepare",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": null
+    },
+    {
+      "case": "alias-valid-audit-disclose",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "disclosure_verified"
+    },
+    {
+      "case": "typed-zero-prepare",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": null
+    },
+    {
+      "case": "typed-zero-brief",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "brief_verified"
+    },
+    {
+      "case": "typed-zero-disclose",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "disclosure_verified"
+    },
+    {
+      "case": "typed-zero-swapped",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "reply_unknown_reference"
+    },
+    {
+      "case": "retry-isolation",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "brief_verified"
+    },
+    {
+      "case": "group-reorder",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "reply_verified"
+    },
+    {
+      "case": "group-markup",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "reply_verified"
+    },
+    {
+      "case": "group-retry-loss",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "reply_missing_reference"
+    },
+    {
+      "case": "group-inflated",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "reply_count_mismatch"
+    },
+    {
+      "case": "group-wrong-group",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "reply_unknown_reference"
+    },
+    {
+      "case": "group-prose",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "reply_unverified_text"
+    },
+    {
+      "case": "group-double",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "reply_table_expected"
+    },
+    {
+      "case": "group-unknown",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "reply_unknown_format"
+    },
+    {
+      "case": "partial-group",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_placeholder_request_id"
+    },
+    {
+      "case": "chain-denied",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "brief_module_not_approved"
+    },
+    {
+      "case": "chain-approved",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "brief_verified"
+    },
+    {
+      "case": "chain-ordering",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "reply_verified"
+    },
+    {
+      "case": "chain-bom-crlf",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "reply_verified"
+    },
+    {
+      "case": "chain-quoted",
+      "expected": 0,
+      "actual": 0,
+      "consistent": true,
+      "reason": "reply_verified"
+    },
+    {
+      "case": "chain-swapped",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "reply_fact_mismatch"
+    },
+    {
+      "case": "chain-repeat",
+      "expected": 1,
+      "actual": 1,
+      "consistent": true,
+      "reason": "reply_duplicate_reference"
+    },
+    {
+      "case": "chain-guess",
+      "expected": 3,
+      "actual": 3,
+      "consistent": true,
+      "reason": "reply_unverified_text"
+    },
+    {
+      "case": "chain-unreadable",
+      "expected": 2,
+      "actual": 2,
+      "consistent": true,
+      "reason": "reply_unreadable"
+    }
+  ]
+}

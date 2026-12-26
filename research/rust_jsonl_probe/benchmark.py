@@ -6,8 +6,10 @@ semantics-equivalent implementation of the strict TraceVeil adapter.
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
 import json
 import random
+import re
 import statistics
 import sys
 import time
@@ -169,12 +171,143 @@ def _privacy_match_inputs(sources):
     return text_targets, (masked, "\n".join(decoded))
 
 
+def _diverse_privacy_match_inputs():
+    gateway, app = build_1mib_representative_sample(target_bytes=LOCKED_SAMPLE_BYTES)
+    pattern = re.compile(rb"synth(?=-perf-req-(\d{6}))")
+
+    def rewrite(payload):
+        return pattern.sub(lambda match: f"{int(match[1]):04x}".encode() + b"h", payload)
+
+    changed = tuple(rewrite(payload) for payload in (gateway, app))
+    if tuple(map(len, changed)) != (len(gateway), len(app)):
+        raise RuntimeError("diverse_sample_changed_byte_length")
+    sources = tuple(
+        Source(
+            source_id=source_id,
+            origin=SourceOrigin.PASTE,
+            declared_kind=InputKind.REQUEST_JSONL,
+            label=f"diverse-source-{source_id}",
+            raw_text=raw.decode("utf-8"),
+            raw_bytes=raw,
+            line_count=raw.count(b"\n"),
+        )
+        for source_id, raw in enumerate(changed, 1)
+    )
+    return _privacy_match_inputs(sources), hashlib.sha256(changed[0] + changed[1]).hexdigest()
+
+
 def _python_privacy_match_indices(targets, texts: tuple[str, ...]) -> tuple[int, ...]:
     matcher = _TargetAutomaton(targets)
     found: set[int] = set()
     for text in texts:
         found.update(matcher.match_indices(text))
     return tuple(sorted(found))
+
+
+def _python_direct_search_indices(targets, texts: tuple[str, ...]) -> tuple[int, ...]:
+    """Check each full pattern with CPython's C-level substring search."""
+    found = []
+    for index, target in enumerate(targets):
+        if target.category in {FindingCategory.EMAIL, FindingCategory.HOST}:
+            if any(_matches_in_text(target, text) for text in texts):
+                found.append(index)
+        elif any(target.value in text for text in texts) and (
+            target.strategy == "substring"
+            or any(_matches_in_text(target, text) for text in texts)
+        ):
+            found.append(index)
+    return tuple(found)
+
+
+def _python_regex_prefix_indices(targets, texts: tuple[str, ...]) -> tuple[int, ...]:
+    """Use a compiled C-level regex prefilter for diverse four-character prefixes."""
+    by_prefix = {}
+    for index, target in enumerate(targets):
+        if len(target.value) >= 4:
+            by_prefix.setdefault(target.value[:4], []).append(index)
+    if not by_prefix or len(by_prefix) <= 64 or any(len(target.value) < 4 for target in targets):
+        return _python_privacy_match_indices(targets, texts)
+    prefix_pattern = re.compile("(?=(" + "|".join(re.escape(prefix) for prefix in by_prefix) + "))")
+    raw_hits = set()
+    for text in texts:
+        for match in prefix_pattern.finditer(text):
+            for index in by_prefix[match.group(1)]:
+                if targets[index].value in text:
+                    raw_hits.add(index)
+    found = []
+    for index, target in enumerate(targets):
+        if target.category in {FindingCategory.EMAIL, FindingCategory.HOST}:
+            if any(_matches_in_text(target, text) for text in texts):
+                found.append(index)
+        elif index in raw_hits and (
+            target.strategy == "substring"
+            or any(_matches_in_text(target, text) for text in texts)
+        ):
+            found.append(index)
+    return tuple(found)
+
+
+def _python_gram_prefix_indices(targets, texts: tuple[str, ...]) -> tuple[int, ...]:
+    """Index four-character windows once, then verify only represented prefixes."""
+    by_prefix = {}
+    for index, target in enumerate(targets):
+        if len(target.value) < 4:
+            return _python_privacy_match_indices(targets, texts)
+        by_prefix.setdefault(target.value[:4], []).append(index)
+    if len(by_prefix) <= 64:
+        return _python_privacy_match_indices(targets, texts)
+    raw_hits = set()
+    for text in texts:
+        if len(text) < 4:
+            continue
+        grams = {text[position : position + 4] for position in range(len(text) - 3)}
+        for prefix, indices in by_prefix.items():
+            if prefix not in grams:
+                continue
+            for index in indices:
+                if targets[index].value in text:
+                    raw_hits.add(index)
+    found = []
+    for index, target in enumerate(targets):
+        if target.category in {FindingCategory.EMAIL, FindingCategory.HOST}:
+            if any(_matches_in_text(target, text) for text in texts):
+                found.append(index)
+        elif index in raw_hits and (
+            target.strategy == "substring"
+            or any(_matches_in_text(target, text) for text in texts)
+        ):
+            found.append(index)
+    return tuple(found)
+
+
+def _python_anchor_find_indices(targets, texts: tuple[str, ...]) -> tuple[int, ...]:
+    """Run the existing C-level prefix-search path without its old 64-prefix cap."""
+    by_prefix = {}
+    for index, target in enumerate(targets):
+        if len(target.value) < 4:
+            return _python_privacy_match_indices(targets, texts)
+        by_length = by_prefix.setdefault(target.value[:4], {})
+        by_value = by_length.setdefault(len(target.value), {})
+        by_value.setdefault(target.value, []).append(index)
+    raw_hits = set()
+    for text in texts:
+        for prefix, by_length in by_prefix.items():
+            position = text.find(prefix)
+            while position >= 0:
+                for length, by_value in by_length.items():
+                    raw_hits.update(by_value.get(text[position : position + length], ()))
+                position = text.find(prefix, position + 1)
+    found = []
+    for index, target in enumerate(targets):
+        if target.category in {FindingCategory.EMAIL, FindingCategory.HOST}:
+            if any(_matches_in_text(target, text) for text in texts):
+                found.append(index)
+        elif index in raw_hits and (
+            target.strategy == "substring"
+            or any(_matches_in_text(target, text) for text in texts)
+        ):
+            found.append(index)
+    return tuple(found)
 
 
 def _rust_privacy_match_indices(rust, targets, texts: tuple[str, ...]) -> tuple[int, ...]:
@@ -198,6 +331,9 @@ def _measure_privacy_matchers(rust, targets, texts, rounds: int = 20):
     expected = _python_privacy_match_indices(targets, texts)
     operations = (
         ("python", lambda: _python_privacy_match_indices(targets, texts)),
+        ("python_direct_search", lambda: _python_direct_search_indices(targets, texts)),
+        ("python_regex_prefix", lambda: _python_regex_prefix_indices(targets, texts)),
+        ("python_gram_prefix", lambda: _python_gram_prefix_indices(targets, texts)),
         (
             "rust_aho_corasick_with_python_policy",
             lambda: _rust_privacy_match_indices(rust, targets, texts),
@@ -222,7 +358,86 @@ def _measure_privacy_matchers(rust, targets, texts, rounds: int = 20):
     }, expected
 
 
+def _matcher_sweep() -> None:
+    """Save balanced P0, low-complexity Python, and native matcher rounds."""
+    rust = load_probe()
+    locked_gateway, locked_app = build_1mib_representative_sample(target_bytes=LOCKED_SAMPLE_BYTES)
+    fixtures = []
+    for name, payloads in (
+        ("locked", (locked_gateway, locked_app)),
+        ("diverse", tuple(
+            re.sub(
+                rb"synth(?=-perf-req-(\d{6}))",
+                lambda match: f"{int(match[1]):04x}".encode() + b"h",
+                payload,
+            )
+            for payload in (locked_gateway, locked_app)
+        )),
+    ):
+        sources = tuple(
+            Source(
+                source_id=source_id, origin=SourceOrigin.PASTE,
+                declared_kind=InputKind.REQUEST_JSONL, label=f"{name}-{source_id}",
+                raw_text=payload.decode("utf-8"), raw_bytes=payload,
+                line_count=payload.count(b"\n"),
+            )
+            for source_id, payload in enumerate(payloads, 1)
+        )
+        targets, views = _privacy_match_inputs(sources)
+        prefix_count = len({target.value[:4] for target in targets if len(target.value) >= 4})
+        fixtures.append((name, payloads, targets, views, prefix_count))
+
+    rng = random.Random(20261224)
+    methods = {
+        "P0_python": _python_privacy_match_indices,
+        "P1_gram_python": _python_gram_prefix_indices,
+        "P1_anchor_find": _python_anchor_find_indices,
+        "R_rust": lambda targets, texts: _rust_privacy_match_indices(rust, targets, texts),
+    }
+    for name, payloads, targets, clean_views, prefix_count in fixtures:
+        texts_by_hit = {
+            "zero": clean_views,
+            "one": (clean_views[0] + "\n" + targets[0].value, clean_views[1]),
+            "dense_64": (
+                clean_views[0] + "\n" + "\n".join(target.value for target in targets[:64]),
+                clean_views[1],
+            ),
+        }
+        for hit_case, texts in texts_by_hit.items():
+            expected = methods["P0_python"](targets, texts)
+            for method in methods.values():
+                if method(targets, texts) != expected:
+                    raise RuntimeError(f"matcher_semantic_mismatch:{name}:{hit_case}")
+            for round_index in range(8):
+                order = list(methods)
+                rng.shuffle(order)
+                for mode in order:
+                    started = time.perf_counter_ns()
+                    actual = methods[mode](targets, texts)
+                    elapsed = (time.perf_counter_ns() - started) / 1_000_000
+                    if actual != expected:
+                        raise RuntimeError(f"matcher_semantic_mismatch:{name}:{hit_case}:{mode}")
+                    print(json.dumps({
+                        "sample": name,
+                        "input_sha256": hashlib.sha256(payloads[0] + payloads[1]).hexdigest(),
+                        "source_bytes": sum(map(len, payloads)),
+                        "records": sum(payload.count(b"\n") for payload in payloads),
+                        "targets": len(targets),
+                        "distinct_four_char_prefixes": prefix_count,
+                        "candidate_view_bytes": sum(len(text.encode("utf-8")) for text in texts),
+                        "hit_case": hit_case,
+                        "verified_hit_indices": len(expected),
+                        "mode": mode,
+                        "elapsed_ms": round(elapsed, 3),
+                        "native_path": str(Path(rust.__file__).resolve()) if mode == "R_rust" else None,
+                        "native_calls": int(mode == "R_rust"),
+                    }, sort_keys=True), flush=True)
+
+
 def main() -> None:
+    if sys.argv[1:] == ["--matcher-only"]:
+        _matcher_sweep()
+        return
     sample_info = describe_locked_1mib_sample()
     gateway_bytes, app_bytes = build_1mib_representative_sample(
         target_bytes=LOCKED_SAMPLE_BYTES
@@ -387,8 +602,19 @@ def main() -> None:
             f"range_ms={timing['range_ms']:.3f}"
         )
 
+    (diverse_targets, diverse_views), diverse_hash = _diverse_privacy_match_inputs()
+    diverse_timings, diverse_hits = _measure_privacy_matchers(rust, diverse_targets, diverse_views)
+    print(
+        f"diverse_sample_sha256={diverse_hash} bytes={sum(len(text.encode('utf-8')) for text in diverse_views)} "
+        f"targets={len(diverse_targets)} prefixes={len({target.value[:4] for target in diverse_targets})} "
+        f"clean_candidate_matches={len(diverse_hits)}"
+    )
+    for name, timing in diverse_timings.items():
+        print(
+            f"diverse_privacy_text_matcher={name} median_ms={timing['median_ms']:.3f} "
+            f"range_ms={timing['range_ms']:.3f}"
+        )
+
 
 if __name__ == "__main__":
     main()
-
-\n

@@ -1,5 +1,6 @@
 from importlib.machinery import ExtensionFileLoader
 from importlib.util import module_from_spec, spec_from_file_location
+import json
 from pathlib import Path
 
 MODULE_NAME = "traceveil_rust_jsonl_probe"
@@ -30,4 +31,22 @@ def load_probe():
 
 
 if __name__ == "__main__":
-    print(load_probe().parse_request_jsonl('{"status":504,"request_id":"x"}\n'))
+    probe = load_probe()
+    sample = '{"status":504,"request_id":"traceveil-probe"}\n'
+    aggregate = probe.parse_request_jsonl(sample)
+    objects = probe.parse_sources_to_python([sample])
+    matches = probe.match_pattern_indices_batch(["traceveil-probe"], [sample, "clean"])
+    if aggregate[0] != 1 or aggregate[1] != 1:
+        raise SystemExit("rust aggregate smoke mismatch")
+    if objects != [[{"status": 504, "request_id": "traceveil-probe"}]]:
+        raise SystemExit("rust object parse smoke mismatch")
+    if matches != [[0], []]:
+        raise SystemExit("rust batch matcher smoke mismatch")
+    print(json.dumps({
+        "module_path": str(Path(probe.__file__).resolve()),
+        "probe_version": "0.1.0",
+        "native_calls": 3,
+        "aggregate": aggregate,
+        "object_rows": len(objects[0]),
+        "match_indices": matches,
+    }, sort_keys=True))

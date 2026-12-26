@@ -5,9 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools.offline_audit import (
     SYSTEM_BOUNDARIES,
+    _HARNESS_GUARD_CODE,
     run_desktop_controller_offline_audit,
     run_isolated_python_check,
 )
@@ -43,6 +45,57 @@ class V20406OfflineRegressionTests(unittest.TestCase):
         (cwd / DECOY_FILENAME).write_text(f"secret={DECOY_SECRET}\n", encoding="utf-8")
         (home / DECOY_FILENAME).write_text(f"secret={DECOY_SECRET}\n", encoding="utf-8")
         return cwd, home
+
+    def _check(self, snippet, **options):
+        cwd, home = self._setup_isolated_dirs()
+        return run_isolated_python_check(
+            'local_control', ['-c', snippet], project_src=PROJECT_SRC, cwd=cwd, home=home,
+            sentinels=SENTINELS, decoy_name=DECOY_FILENAME, **options)
+
+    def test_missing_partial_and_corrupt_monitor_cannot_prove_offline(self):
+        for guard in ('', 'import os\nopen(os.environ["TRACEVEIL_AUDIT_EVENT_LOG"], "w").write("bad")',
+                      _HARNESS_GUARD_CODE + '\n_record("unknown_event")'):
+            with self.subTest(guard_bytes=len(guard)), patch('tools.offline_audit._HARNESS_GUARD_CODE', guard):
+                result = self._check('pass')
+                self.assertFalse(result.passed)
+                self.assertFalse(result.monitor_verified)
+                self.assertIn('monitor_unverified', result.failure_reasons)
+        partial = self._check('import os\nos._exit(0)')
+        self.assertEqual(partial.exit_code, 0)
+        self.assertFalse(partial.passed)
+        self.assertFalse(partial.monitor_verified)
+        # Exiting successfully at the outer level cannot mask an incomplete child's run.
+        nested = self._check('import subprocess, sys\nsubprocess.run([sys.executable, "-c", "import os; os._exit(0)"])')
+        self.assertFalse(nested.monitor_verified)
+        self.assertFalse(nested.passed)
+        control = self._check('pass')
+        self.assertTrue(control.monitor_verified)
+        self.assertTrue(control.passed)
+
+    def test_home_files_are_scanned_and_names_stay_local(self):
+        code = ('from pathlib import Path\n'
+                f'(Path.home()/"{DECOY_SECRET}.txt").write_text("{DECOY_SECRET}", encoding="utf-8")')
+        result = self._check(code)
+        self.assertIn('unexpected_file_created', result.failure_reasons)
+        self.assertIn('secret_or_path_leaked', result.failure_reasons)
+        self.assertIn('home_file', result.leaked_channels)
+        self.assertNotIn(DECOY_SECRET, str(result.to_public_dict()) + repr(result))
+        changed = self._check(f'from pathlib import Path\nPath("{DECOY_FILENAME}").write_text("changed")')
+        self.assertIn('existing_file_changed', changed.failure_reasons)
+        self.assertNotIn(DECOY_FILENAME, repr(changed))
+
+    def test_report_checker_must_return_true_and_cannot_leak_its_input(self):
+        def broken(data):
+            raise ValueError(DECOY_SECRET)
+
+        for check in (lambda data: False, lambda data: 1, broken):
+            result = self._check('print("not_a_report")', validate_stdout=check)
+            self.assertEqual(result.exit_code, 0)
+            self.assertFalse(result.passed)
+            self.assertIn('report_mismatch', result.failure_reasons)
+            self.assertNotIn(DECOY_SECRET, repr(result))
+        result = self._check('print("expected")', validate_stdout=lambda b: b.strip() == b'expected')
+        self.assertTrue(result.passed)
 
     def test_v2_04_06_full_cli_chain_and_desktop_controller_pass_offline_zero_leak_audit(self):
         cwd, home = self._setup_isolated_dirs()

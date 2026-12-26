@@ -1,0 +1,29 @@
+sample_bytes=1048731 gateway_bytes=516018 app_bytes=532713 gateway_records=5059 app_records=5059 combined_sha256=b157de7cf5d97966189d4bcbf13d6405933c841c348d92334a43b37b731b21b9
+interleaved_rounds=20; Rust aggregate, index counts, compact row projections, and full object conversion checked against Python results
+python_aggregate_per_source median_ms=33.433 range_ms=3.944
+rust_aggregate_two_ffi_calls median_ms=7.960 range_ms=1.365
+rust_aggregate_one_batched_ffi_call median_ms=8.322 range_ms=5.172
+python_index_per_source median_ms=25.333 range_ms=7.466
+rust_index_two_ffi_calls median_ms=11.634 range_ms=1.809
+rust_index_one_batched_ffi_call median_ms=12.236 range_ms=1.476
+python_extract_per_source median_ms=22.747 range_ms=4.056
+rust_extract_two_ffi_calls_with_python_objects median_ms=10.984 range_ms=1.334
+rust_extract_one_batched_ffi_call_with_python_objects median_ms=11.597 range_ms=2.432
+python_full_object_parse_per_source median_ms=44.225 range_ms=2.831
+rust_full_object_parse_two_ffi_calls median_ms=13.076 range_ms=4.366
+rust_full_object_parse_one_batched_ffi_call median_ms=13.125 range_ms=4.419
+traceveil_adapter_spans=False median_ms=197.209 range_ms=144.623 records=10118
+traceveil_adapter_spans=True median_ms=315.630 range_ms=241.246 records=10118
+duplicate_key_contract_mismatch=python:duplicate_json_key,rust_probe:accepted(1 record)
+privacy_text_matcher_targets=10121 candidate_view_bytes=177991 clean_candidate_matches=0 synthetic_residual_matches=1
+privacy_text_matcher=python median_ms=5.730 range_ms=30.711
+privacy_text_matcher=python_direct_search median_ms=252.519 range_ms=15.772
+privacy_text_matcher=python_regex_prefix median_ms=7.699 range_ms=15.051
+privacy_text_matcher=python_gram_prefix median_ms=8.385 range_ms=42.859
+privacy_text_matcher=rust_aho_corasick_with_python_policy median_ms=11.885 range_ms=3.538
+diverse_sample_sha256=0534986e605478ffe78f7adb14283ff8984e93cfed9891fa30f3fd319a71349a bytes=177991 targets=10121 prefixes=5063 clean_candidate_matches=0
+diverse_privacy_text_matcher=python median_ms=67.857 range_ms=44.043
+diverse_privacy_text_matcher=python_direct_search median_ms=259.331 range_ms=10.820
+diverse_privacy_text_matcher=python_regex_prefix median_ms=1928.403 range_ms=82.589
+diverse_privacy_text_matcher=python_gram_prefix median_ms=62.789 range_ms=2.768
+diverse_privacy_text_matcher=rust_aho_corasick_with_python_policy median_ms=17.793 range_ms=2.810

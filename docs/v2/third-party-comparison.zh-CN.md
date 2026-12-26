@@ -2,7 +2,8 @@
 
 ## 1. 现状与诚实边界
 
-- **当前状态**：`pending_real_tool_run`（本机仅交付可执行的输入输出适配、离线合成样本与独立评分器 [third_party_adapter.py](../../src/traceveil/v2/third_party_adapter.py)；尚未在本机安装并实测外部第三方脱敏工具，**不宣称外部对比已完成**）。
+- **通用适配器** [third_party_adapter.py](../../src/traceveil/v2/third_party_adapter.py) 的示例模式仍标记为 `pending_real_tool_run`。该状态仅适用于未提供实测证据的示例。
+- **独立实跑** [HTTP 对照实验](handoff-bench.zh-CN.md) 使用版本固定的 LogVeil 1.0.0 源码，对八组公开合成案例分别实测默认及自定义规则。该结果只覆盖文中限定的请求日志、版本和配置。
 - 单元测试中的手写候选结果严格标记为 `evidence_source = "stub_fixture"`，与真实本机工具运行结果（`evidence_source = "measured_local_tool"`）隔离。
 
 ## 2. 离线接入与复现步骤

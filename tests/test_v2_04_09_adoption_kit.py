@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -22,6 +24,44 @@ DOCS_V2 = PROJECT / "docs/v2"
 
 
 class V20409AdoptionKitTests(unittest.TestCase):
+    def test_both_documented_tours_run_from_empty_folders(self):
+        for lang, name in (("zh", "90s-walkthrough.zh-CN.md"), ("en", "quickstart.en.md")):
+            with self.subTest(lang=lang), tempfile.TemporaryDirectory() as tmp:
+                cwd = Path(tmp)
+                text = (DOCS_V2 / name).read_text(encoding="utf-8")
+                steps = re.findall(r"^```powershell\n(.*?)^```", text, re.M | re.S)
+                self.assertEqual(len(steps), 2)
+                raw = re.search(r"\$reply = @'\n(.+?)\n'@", steps[1], re.S)[1]
+                self.assertIn("| 88 |", raw)
+                self.assertIn("$reply.Replace('| 88 |', '| 42 |')", steps[1])
+                commands = re.findall(r"(?:^|\| )python -m traceveil ([^\n]+)", "\n".join(steps), re.M)
+                self.assertEqual(len(commands), 5)
+                env = dict(os.environ, PYTHONPATH=str(PROJECT / "src"), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+                for i, (line, expected) in enumerate(zip(commands, (0, 0, 0, 1, 0), strict=True)):
+                    reply = raw.replace("| 88 |", "| 42 |") if i == 4 else raw
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "traceveil", *line.split()], cwd=cwd, env=env, capture_output=True,
+                        input=(reply + "\r\n").encode() if i > 2 else b"", timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, expected, (i, proc.stderr))
+                    if i == 0:
+                        continue
+                    self.assertIn("--lang " + lang, line)
+                    report = json.loads(proc.stdout)
+                    self.assertTrue(report["synthetic_demo"])
+                    self.assertEqual(report["exit_code"], expected)
+                    if i == 1:
+                        initial = (cwd / "sample.md").read_bytes()
+                        self.assertTrue(initial.endswith(b"| S1#1 | S2#1 | `TimeoutError` | 42 |\n"))
+                    elif i == 3:
+                        self.assertEqual(report["reason"], "reply_fact_mismatch")
+                        self.assertEqual(report["reply_line"], 3)
+                        self.assertEqual(report["brief_reference"], "S1#1->S2#1")
+                    elif i == 4:
+                        self.assertEqual(report["reason"], "reply_verified")
+                    self.assertEqual((cwd / "sample.md").read_bytes(), initial)
+                    self.assertEqual(list(cwd.iterdir()), [cwd / "sample.md"])
+
     def test_v2_04_09_clean_temp_dir_replays_bilingual_commands_one_pass_and_one_blocked(self):
         # Verify bilingual docs exist, separate source vs installed paths, and reuse template is blank.
         en_doc = (DOCS_V2 / "quickstart.en.md").read_text(encoding="utf-8")

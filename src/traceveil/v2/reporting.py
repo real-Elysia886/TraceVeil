@@ -22,6 +22,22 @@ def _issue_sort_key(issue):
     )
 
 
+def _visible_issues(ordered, limit):
+    """Keep distinct diagnostics visible before filling the budget with repeated locations."""
+    if not limit or len(ordered) <= limit:
+        return ordered[:limit]
+    first = {}
+    for index, issue in enumerate(ordered):
+        first.setdefault((issue.severity, issue.section, issue.code), index)
+    priority = {"error": 0, "fail": 1, "review": 2, "info": 3}
+    selected = set(sorted(first.values(), key=lambda i: priority[ordered[i].severity])[:limit])
+    for index in range(limit):
+        if len(selected) == limit:
+            break
+        selected.add(index)
+    return tuple(ordered[i] for i in sorted(selected))
+
+
 def _with_coverage_guards(coverage, metrics, existing_issues):
     required = []
     if metrics.uncovered_segments > 0:
@@ -96,7 +112,7 @@ def build_audit_report(
     all_issues = tuple(sorted(tuple(issues) + guard_issues, key=_issue_sort_key))
     section_count = privacy.issue_count + utility.issue_count + coverage.issue_count
     total = max(section_count, len(all_issues))
-    visible = all_issues[:max_issues]
+    visible = _visible_issues(all_issues, max_issues)
     return AuditReport(
         mode=mode,
         profile=profile,

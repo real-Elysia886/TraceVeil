@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
 from typing import Any, NamedTuple
 
@@ -25,6 +25,8 @@ from .contracts import (
     SectionStatus,
     Source,
 )
+from .detect_entities import is_request_identifier
+from .query_guidance import HTTP_ID_GAPS
 
 _REQUEST_RECORD_KINDS = frozenset({
     RecordKind.REQUEST_GATEWAY, RecordKind.REQUEST_APP, RecordKind.REQUEST_RECORD,
@@ -46,6 +48,7 @@ class _CanonicalRequestRow:
     status: int | None
     event: str | None
     diag_line: int | None
+    placeholder: bool = False
 
     @property
     def is_app(self) -> bool:
@@ -108,9 +111,7 @@ def _canonical_row(
     event: Any,
     line: Any,
 ) -> _CanonicalRequestRow:
-    # Only exact str and int values enter the key. This excludes booleans and
-    # keeps integer IDs distinct from their textual spellings.
-    key = (scope, request) if type(request) in (str, int) and request != "" else None
+    key = (scope, request) if is_request_identifier(request) else None
     return _CanonicalRequestRow(
         pos,
         line_no,
@@ -118,22 +119,21 @@ def _canonical_row(
         status if type(status) is int else None,
         event if type(event) is str and event else None,
         line if type(line) is int and line >= 1 else None,
+        placeholder=key is None and type(request) is str and request != "",
     )
 
 
 def _extract_orig_row(
     rec: Record, *, scope: str, config: RequestJSONLConfig,
 ) -> _CanonicalRequestRow:
-    raw, resolved = rec.raw_fields, rec.resolved_fields
+    # The adapter already applied config. A missing binding includes ambiguous
+    # literal/dotted paths. Never pick one of the raw fields by iteration order.
+    resolved = rec.resolved_fields
     request = resolved.get("request")
-    if request is None:
-        request = next((raw[name] for name in config.request_fields if name in raw), None)
     loc = rec.location
     return _canonical_row(
         (loc.source, loc.record), loc.line or loc.record, scope, request,
-        resolved.get("status", raw.get(config.status_field)),
-        resolved.get("event", raw.get(config.event_field)),
-        resolved.get("line", raw.get(config.line_field)),
+        resolved.get("status"), resolved.get("event"), resolved.get("line"),
     )
 
 
@@ -149,6 +149,34 @@ def _extract_cand_row(rec: ParsedCandidateRecord) -> _CanonicalRequestRow:
 _AlignedPair = tuple[_CanonicalRequestRow, _CanonicalRequestRow]
 
 
+def _comparable_candidates(
+    originals: Sequence[_CanonicalRequestRow], candidates: Sequence[_CanonicalRequestRow], target_status: int,
+) -> Sequence[_CanonicalRequestRow]:
+    """Do not invent joins from facts missing in the current source snapshot.
+
+    Only ignore values that require REVIEW independently. Preserve every
+    available field, including the other half of an incomplete diagnosis.
+    """
+    missing = {row.pos: row for row in originals if row.key is None or
+               (row.event is None) != (row.diag_line is None)}
+    if not missing:
+        return candidates
+    targets = {r.key for r in originals if r.status == target_status}
+    compared = []
+    for candidate in candidates:
+        row = missing.get(candidate.pos)
+        if row is not None:
+            if row.key is None:
+                candidate = replace(candidate, key=None)
+            if row.key is None or row.key in targets:
+                if row.event is None and row.diag_line is not None:
+                    candidate = replace(candidate, event=None)
+                if row.diag_line is None and row.event is not None:
+                    candidate = replace(candidate, diag_line=None)
+        compared.append(candidate)
+    return compared
+
+
 def _compare_records(aligned: Sequence[_AlignedPair], failures: list[IssueRef]) -> int:
     forward: dict[_RequestKey, _RequestKey] = {}
     reverse: dict[_RequestKey, _RequestKey] = {}
@@ -162,8 +190,6 @@ def _compare_records(aligned: Sequence[_AlignedPair], failures: list[IssueRef]) 
             failures.append(original.failure("diagnostic_field_mismatch"))
 
         if original.key is None:
-            if candidate.key is not None:
-                failures.append(original.failure("unexpected_candidate_request_id"))
             continue
         if candidate.key is None:
             failures.append(original.failure("missing_candidate_request_id"))
@@ -189,6 +215,30 @@ def _pair_count(rows: Sequence[_CanonicalRequestRow], target_status: int) -> int
         gateways[row.key] - at_position[row.key, row.pos]
         for row in rows if row.key is not None and row.is_app
     )
+
+
+def _source_gap(rows: Sequence[_CanonicalRequestRow], target_status: int) -> IssueRef | None:
+    """Each targeted original needs a complete match at another physical position."""
+    complete = Counter()
+    incomplete = {}
+    for row in rows:
+        if row.placeholder:
+            return IssueRef("query_placeholder_request_id", "utility", "review", *row.pos, row.line_no)
+        if row.key is None:
+            continue
+        if row.is_app:
+            complete[row.key] += 1
+        elif row.event is not None or row.diag_line is not None:
+            incomplete.setdefault(row.key, row)
+    for row in rows:
+        if row.key is None or row.status != target_status:
+            continue
+        if row.key in incomplete:
+            app = incomplete[row.key]
+            return IssueRef("query_incomplete_event", "utility", "review", *app.pos, app.line_no)
+        if complete[row.key] <= int(row.is_app):
+            return IssueRef("query_unmatched_request", "utility", "review", *row.pos, row.line_no)
+    return None
 
 
 def _compute_504_multiset(
@@ -358,6 +408,7 @@ def _compare_requests(
     pair_limit: int,
 ) -> RequestVerificationResult:
     by_source = {row.pos: row for row in originals}
+    candidates = _comparable_candidates(originals, candidates, target_status)
     by_candidate = {}
     for row in candidates:
         by_candidate.setdefault(row.pos, row)
@@ -378,6 +429,11 @@ def _compare_requests(
     failures: list[IssueRef] = []
     comparable = _compare_records(aligned, failures)
     counts = _query_counts(originals, candidates, aligned, duplicates, target_status, pair_limit)
+    # Missing input keys take precedence over the consequent missing partner.
+    if counts is not None and not any(i.code in HTTP_ID_GAPS or i.code == "ambiguous_field_path" for i in reviews):
+        gap = _source_gap(originals, target_status)
+        if gap is not None:
+            reviews.append(gap)
     if counts is None:
         reviews = [IssueRef("correlation_pair_limit_exceeded", "utility", "review")]
         counts = _MatchCounts()

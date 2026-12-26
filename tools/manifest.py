@@ -13,7 +13,45 @@ from pathlib import Path, PurePosixPath
 import sys
 
 
+# Only this workflow is a test fixture. Never open other hidden trees.
+_CI_WORKFLOW = ".github/workflows/ci.yml"
 PUBLIC_FILES = frozenset({
+    _CI_WORKFLOW,
+    "docs/v2/90s-walkthrough.zh-CN.md",
+    "docs/v2/classroom-10min-lab.zh-CN.md",
+    "docs/v2/defense-3min-script.zh-CN.md",
+    "docs/v2/handoff-v2-round1.zh-CN.md",
+    "docs/v2/issue-template-snippet.md",
+    "docs/v2/local-install-candidate.zh-CN.md",
+    "docs/v2/quickstart.en.md",
+    "docs/v2/report-contract-v1.zh-CN.md",
+    "docs/v2/reproduction-receipt-template.zh-CN.md",
+    "docs/v2/reuse-followup-template.zh-CN.md",
+    "docs/v2/windows-desktop-packaging.zh-CN.md",
+    "examples/downstream_ci/ci_gate.py",
+    "examples/downstream_ci/downstream-ci-snippet.yml",
+    "examples/maintainer_integration/ISSUE_TEMPLATE_OPTIN.md",
+    "examples/maintainer_integration/README.md",
+    "examples/maintainer_integration/prepare_bug_report.py",
+    "tests/provenance_test_support.py",
+    "traceveil_review_tests.py",
+    "scripts/build_trial.py", "docs/v2/trial.zh-CN.md", "docs/v2/windows-notices.md",
+    "tools/roundtrip_cases.py", "tools/roundtrip_bench.py",
+    "docs/v2/roundtrip-bench-before.json", "docs/v2/roundtrip-bench.json", "docs/v2/roundtrip-bench.zh-CN.md",
+    "tools/recheck_cases.py", "tools/recheck_bench.py",
+    "docs/v2/recheck-bench.zh-CN.md",
+    "docs/v2/recheck-bench-before.json", "docs/v2/recheck-bench.json",
+    "docs/v2/evidence-bench.zh-CN.md", "docs/v2/evidence-bench-before.json",
+    "tools/evidence_cases.py", "tools/evidence_bench.py", "docs/v2/evidence-bench.json",
+    "docs/v2/http-layout.zh-CN.md",
+    "examples/grouped_http/layout.json", "examples/grouped_http/alpha-gateway.jsonl",
+    "examples/grouped_http/alpha-app.jsonl", "examples/grouped_http/beta-gateway.jsonl",
+    "examples/grouped_http/beta-app.jsonl",
+    "tools/handoff_lab.py", "tools/handoff_lab.html",
+    "tools/reply_bench.py", "docs/v2/reply-bench.json", "docs/v2/reply.zh-CN.md",
+    "examples/replies/verified.md", "examples/replies/wrong-line.md", "examples/replies/extra-text.md",
+    "tools/handoff_bench.py", "docs/v2/handoff-bench.zh-CN.md", "docs/v2/handoff-bench.json",
+    "docs/v2/handoff.zh-CN.md",
     "tools/__init__.py", "tools/adoption_kit.py", "tools/bench_quality.py", "tools/bench_secrets.py",
     "tools/coldstart.py", "tools/contest_checklist.py", "tools/contribution_ledger.py",
     "tools/defense_rehearsal.py", "tools/desktop_build.py", "tools/final_acceptance.py",
@@ -23,7 +61,7 @@ PUBLIC_FILES = frozenset({
     "scripts/run_v21_experiment.py", "scripts/test_v21_tasks.py", "scripts/v21_tasks.py",
     "src/traceveil/v2/data/report_examples/pass.json", "src/traceveil/v2/data/report_examples/fail.json",
     "src/traceveil/v2/data/report_examples/review.json", "src/traceveil/v2/data/report_examples/error.json",
-    "LICENSE", "README.md", "pyproject.toml", "scripts/v2_tasks.py",
+    "LICENSE", "README.md", "ROADMAP.md", "pyproject.toml", "scripts/v2_tasks.py",
     "docs/TraceVeil-v2-plan.zh-CN.md", "docs/v2/tasks-01-04.zh-CN.md",
     "docs/v2/tasks-05-09.zh-CN.md", "docs/v2/dual.zh-CN.md", "docs/v2/start.zh-CN.md",
     "docs/v2/getting-started.zh-CN.md", "docs/v2/feedback-template.zh-CN.md",
@@ -48,6 +86,8 @@ def _blocked(parts):
 def allowed_public_path(relative):
     """Decide from a relative POSIX path alone; unknown paths default to False."""
     text = str(relative)
+    if text == _CI_WORKFLOW:
+        return True
     path = PurePosixPath(text)
     if path.is_absolute() or "\\" in text or not path.parts or _blocked(path.parts):
         return False
@@ -63,10 +103,14 @@ def allowed_public_path(relative):
 
 
 def _allowed_directory(relative):
+    if relative in {".github", ".github/workflows"}:
+        return True
     parts = PurePosixPath(relative).parts
     if _blocked(parts):
         return False
-    if relative in {"src", "tests", "schemas", "examples", "scripts", "tools", "docs", "docs/v2"}:
+    if relative in {"src", "tests", "schemas", "examples", "examples/grouped_http", "examples/replies",
+                    "examples/downstream_ci", "examples/maintainer_integration",
+                    "scripts", "tools", "docs", "docs/v2"}:
         return True
     return len(parts) >= 2 and parts[:2] == ("src", "traceveil")
 

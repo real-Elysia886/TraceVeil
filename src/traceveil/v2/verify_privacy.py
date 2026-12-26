@@ -18,6 +18,7 @@ from typing import Any
 from .adapter_jsonl import AdapterResult, normalize_request_key
 from .candidate_parser import ParsedCandidateRecord, ParsedExternalCandidate
 from .contracts import (
+    physical_lines,
     ALLOWED_RECORD_FIELDS,
     EnvelopeFormat,
     FindingCategory,
@@ -41,6 +42,8 @@ from .detect_entities import (
     is_placeholder_value,
     detect_entities_in_record,
     detect_entities_in_text,
+    path_identities,
+    split_path_components,
 )
 from .detect_secrets import (
     ALL_HIGH_RISK_KEYS,
@@ -58,10 +61,11 @@ from .verify_traceback import scan_original_traceback
 _PROTOCOL_INTEGERS = frozenset(
     {"source", "record", "version", "status", "line", "chain_index", "frame_index"}
 )
+_MAX_ANCHOR_FIND_GROUPS = 512
+_SHORT_FIND_GROUP_MIN_TARGETS = 128
+_SHORT_AUTOMATON_MIN_PRESENT_CHARACTERS = 512
+_TargetKey = tuple[str, str, FindingCategory, bool]
 
-_USER_SEGMENT_RE = re.compile(
-    r"(?:/(?:home|Users)/|[A-Za-z]:(?:\\\\|\\)Users(?:\\\\|\\))([^/\\\s\"'<>|]+)"
-)
 _CONN_CREDS_RE = re.compile(
     r"://([^/\s\"'<>@:]+):([^/\s\"'<>@]+)@"
 )
@@ -106,7 +110,7 @@ def _ascii_lower_view(value: str) -> str:
     confusable mapping, and implicit IDNA conversion.  Only EMAIL and HOST
     targets use this view, and the original value remains stored unchanged.
     """
-    return value.translate(_ASCII_LOWER_TABLE)
+    return value.lower() if value.isascii() else value.translate(_ASCII_LOWER_TABLE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +123,7 @@ class _SensitiveTarget:
     source: int
     record: int
     number: int | float | None = field(default=None, repr=False)
+    module_evidence: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,7 +405,7 @@ def _external_candidate_mask_spans(
     if parsed_candidate.mapping_version == "external-jsonl-v1":
         by_line = {row.line_number: row for row in parsed_candidate.records}
         offset = 0
-        for number, line in enumerate(raw_text.splitlines(keepends=True), 1):
+        for number, line in enumerate(physical_lines(raw_text, keepends=True), 1):
             record = by_line.get(number)
             node = _scan_document(line)
             if node is not None:
@@ -889,13 +894,14 @@ def _number_equivalent(text: str) -> int | float | None:
 
 def _add_target(
     targets: list[_SensitiveTarget],
-    seen: set[tuple[str, str]],
+    seen: set[_TargetKey],
     *,
     value: str,
     category: FindingCategory,
     source: int,
     record: int,
     strategy_override: str | None = None,
+    module_evidence: bool = False,
 ) -> None:
     cleaned = value.strip()
     if not cleaned:
@@ -905,7 +911,9 @@ def _add_target(
     if category in HIGH_RISK_CATEGORIES and not any(char.isalnum() for char in cleaned):
         return
     strategy = strategy_override or _strategy_for(category, cleaned)
-    key = (cleaned, strategy)
+    # Equal spellings may carry different obligations (case folding, numeric
+    # credential checks, or permission to disclose only an exception name).
+    key = (cleaned, strategy, category, module_evidence)
     if key in seen:
         return
     seen.add(key)
@@ -913,6 +921,7 @@ def _add_target(
         _SensitiveTarget(
             value=cleaned,
             number=_number_equivalent(cleaned) if strategy in ("short_structured", "substring") else None,
+            module_evidence=module_evidence,
             category=category,
             strategy=strategy,
             source=source,
@@ -925,7 +934,7 @@ def _add_inline_credential_components(
     value: str,
     *,
     targets: list[_SensitiveTarget],
-    seen: set[tuple[str, str]],
+    seen: set[_TargetKey],
     category: FindingCategory,
     source: int,
     record: int,
@@ -963,7 +972,7 @@ def _add_high_risk_value_targets(
     source: int,
     record: int,
     targets: list[_SensitiveTarget],
-    seen: set[tuple[str, str]],
+    seen: set[_TargetKey],
 ) -> bool:
     """Collect a protected value and its bounded scalar members.
 
@@ -1036,7 +1045,7 @@ def _request_lines(source: Source, adapted: AdapterResult | None) -> list[_Parse
     if adapted is not None and adapted.records:
         return [(r.location.line or r.location.record, r.raw_text, r.raw_fields) for r in adapted.records]
     lines = []
-    for number, line in enumerate(source.raw_text.splitlines(), 1):
+    for number, line in enumerate(physical_lines(source.raw_text), 1):
         if not line.strip():
             continue
         try:
@@ -1067,10 +1076,10 @@ def _needs_text_detection(lines: Sequence[_ParsedLine], request_fields: Collecti
 
 def _scan_request_chunks(
     source: Source, rows: Sequence[_ParsedLine], allowed_basenames: Collection[str],
-    targets: list[_SensitiveTarget], seen: set[tuple[str, str]],
+    targets: list[_SensitiveTarget], seen: set[_TargetKey],
 ) -> bool:
     """Use the same physical offset to rebase both detectors' bounded scans."""
-    raw_lines = source.raw_text.splitlines(keepends=True)
+    raw_lines = physical_lines(source.raw_text, keepends=True)
     record_by_line = {number: index for index, (number, _, _) in enumerate(rows, 1)}
     starts = [0]
     for line in raw_lines:
@@ -1096,24 +1105,33 @@ def _scan_request_chunks(
 
 
 def _file_targets(value: str, allowed_basenames: Collection[str]) -> Iterator[tuple[str, FindingCategory]]:
-    for match in _USER_SEGMENT_RE.finditer(value):
-        yield match[1], FindingCategory.USER_IDENTITY
-    split_at = max(value.rfind("/"), value.rfind("\\")) + 1
-    basename = value[split_at:]
+    yield from path_identities(value)
+    split_at, canonical, basename = split_path_components(value)
+    if split_at and (basename in allowed_basenames or value.startswith("\\\\")):
+        yield value[:split_at], FindingCategory.PATH_PREFIX
     if basename in allowed_basenames:
-        if split_at:
-            yield value[:split_at], FindingCategory.PATH_PREFIX
         return
-    canonical = value.replace("\\\\", "/").replace("\\", "/")
     yield canonical, FindingCategory.FILENAME
     if basename and basename != canonical:
         yield basename, FindingCategory.FILENAME
 
 
+def _nested_members(value: Any) -> Iterator[tuple[str, Any]]:
+    """Walk decoded JSON containers. Known credential containers have their own bounds."""
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            yield key, child
+            if normalize_secret_key(key) not in ALL_HIGH_RISK_KEYS:
+                yield from _nested_members(child)
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            yield from _nested_members(child)
+
+
 def _add_request_targets(
     source: Source, lines: Sequence[_ParsedLine], adapted: AdapterResult | None,
     request_fields: Collection[str], allowed_basenames: Collection[str],
-    targets: list[_SensitiveTarget], seen: set[tuple[str, str]],
+    targets: list[_SensitiveTarget], seen: set[_TargetKey],
 ) -> bool:
     source_id = source.source_id
 
@@ -1143,10 +1161,9 @@ def _add_request_targets(
             unclosed |= has_unclosed_high_risk_block(secrets)
             for hit in secrets + entities:
                 _collect_finding_targets(hit, line, targets, seen)
-        for key, value in fields.items():
+        for key, value in _nested_members(fields):
             if key in request_fields and type(value) in (str, int):
-                if not adapted or not adapted.records or adapted.records[index - 1].resolved_fields.get("request") != value:
-                    add_request(value, index)
+                add_request(value, index)
             elif type(value) is str and (category := _JSON_IDENTITY_FIELDS.get(normalize_request_key(key))):
                 if not is_placeholder_value(value):
                     _add_target(targets, seen, value=value, category=category, source=source_id, record=index)
@@ -1163,13 +1180,30 @@ def _add_request_targets(
     return unclosed
 
 
+# Restrict the exemption to the exact module token in a simple import statement.
+# A comment, URL, alias or string on the same line is still scanned in full.
+_IMPORT_STMT = re.compile(r"    [ \t]*import[ \t]+([\w.]+)(?:[ \t]+as[ \t]+\w+)?[ \t]*(?:#.*)?")
+_FROM_STMT = re.compile(r"    [ \t]*from[ \t]+([\w.]+)[ \t]+import[ \t]+\w+(?:[ \t]+as[ \t]+\w+)?[ \t]*(?:#.*)?")
+
+
 def _add_traceback_targets(
-    source: Source, targets: list[_SensitiveTarget], seen: set[tuple[str, str]],
-) -> set[str]:
-    builtins = set()
-    for exc in scan_original_traceback(source).exceptions:
+    source: Source, targets: list[_SensitiveTarget], seen: set[_TargetKey], allowed_modules: Collection[str],
+) -> set[tuple[int, int]]:
+    # A dotted name resembles a hostname. Exempt only the parsed token, so
+    # an identical host in a URL or on another line remains protected.
+    syntax_spans = set()
+    scan = scan_original_traceback(source)
+    imports = {}
+    if not scan.exceptions:
+        return syntax_spans
+    lines = physical_lines(source.raw_text, keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    for exc in scan.exceptions:
+        start = offsets[exc.line - 1]
         if exc.exception_type.startswith("builtins."):
-            builtins.add(exc.exception_type)
+            syntax_spans.add((start, start + len(exc.exception_type)))
         if exc.exception_type not in {"ModuleNotFoundError", "builtins.ModuleNotFoundError"}:
             continue
         _add_target(
@@ -1177,21 +1211,48 @@ def _add_traceback_targets(
             source=source.source_id, record=1, strategy_override="substring",
         )
         if name := exc.missing_module:
+            if "." in name:
+                name_start = start + lines[exc.line - 1].rindex(name)
+                syntax_spans.add((name_start, name_start + len(name)))
+                if name in allowed_modules:
+                    imports[exc.chain_index] = name
             _add_target(
                 targets, seen, value=name, category=FindingCategory.UNKNOWN,
                 source=source.source_id, record=1, strategy_override="short_structured" if len(name) <= 2 else "substring",
+                module_evidence=True,
             )
-    return builtins
+    if imports:
+        for frame in scan.frame_runs:
+            # Source line numbers are one-based. The snippet immediately after
+            # a frame therefore has this index in the zero-based list of lines.
+            index = frame.source_line
+            name = imports.get(frame.chain_index)
+            if not name or index >= len(lines):
+                continue
+            snippet = lines[index].rstrip("\r\n")
+            match = _IMPORT_STMT.fullmatch(snippet) or _FROM_STMT.fullmatch(snippet)
+            if match and match[1] == name:
+                syntax_spans.add((offsets[index] + match.start(1), offsets[index] + match.end(1)))
+    return syntax_spans
 
 
 def _extract_targets_from_sources(
     sources: Sequence[Source], *, manual_annotations: Sequence[ManualAnnotation] = (),
     request_fields: Collection[str] = DEFAULT_REQUEST_FIELDS, allowed_basenames: Collection[str] = (),
     request_adapted: Mapping[int, AdapterResult] | None = None,
+    request_bindings: Sequence[tuple[int, int, str | int]] = (),
+    allowed_modules: Collection[str] = (),
 ) -> tuple[list[_SensitiveTarget], bool]:
     """Derive targets exclusively from originals and manual annotations."""
     targets: list[_SensitiveTarget] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[_TargetKey] = set()
+    # Independent brief readback can bind dotted IDs even on omitted rows.
+    # Keep the default identity scans as well, including unselected keys.
+    for sid, record, value in request_bindings:
+        if not is_placeholder_value(value):
+            _add_target(targets, seen, value=str(value), category=FindingCategory.REQUEST_ID,
+                        source=sid, record=record,
+                        strategy_override="short_structured" if type(value) is int else None)
     has_unclosed = False
     for source in sources:
         text = source.raw_text
@@ -1205,15 +1266,15 @@ def _extract_targets_from_sources(
                     source, lines, adapted, request_fields, allowed_basenames, targets, seen,
                 )
                 continue
-        builtins = set()
+        syntax_spans = set()
         if source.declared_kind is InputKind.PYTHON_TRACEBACK:
-            builtins = _add_traceback_targets(source, targets, seen)
+            syntax_spans = _add_traceback_targets(source, targets, seen, allowed_modules)
         secrets = detect_high_risk_in_text(text, source=source.source_id, record=1)
         entities = detect_entities_in_text(text, source=source.source_id, record=1, allowed_basenames=allowed_basenames)
         has_unclosed |= has_unclosed_high_risk_block(secrets)
         for hit in secrets + entities:
             span = hit.location.span
-            if hit.category is FindingCategory.HOST and span and text[span.start:span.end] in builtins:
+            if hit.category is FindingCategory.HOST and span and (span.start, span.end) in syntax_spans:
                 continue
             _collect_finding_targets(hit, text, targets, seen)
 
@@ -1236,7 +1297,7 @@ def _collect_finding_targets(
     hit: Any,
     backing_text: str,
     targets: list[_SensitiveTarget],
-    seen: set[tuple[str, str]],
+    seen: set[_TargetKey],
     *,
     span_offset: int = 0,
     record_override: int | None = None,
@@ -1281,19 +1342,17 @@ def _collect_finding_targets(
                 source=hit.location.source,
                 record=record,
             )
-        # Extract username component from local OS path prefixes (e.g. /home/demo_user/ -> demo_user).
         if hit.category is FindingCategory.PATH_PREFIX:
-            for m in _USER_SEGMENT_RE.finditer(variant):
-                username = m.group(1)
-                if len(username) >= 3:
+            for name, category in path_identities(variant):
+                if category is FindingCategory.HOST or len(name) >= 3:
                     _add_target(
                         targets,
                         seen,
-                        value=username,
-                        category=FindingCategory.USER_IDENTITY,
+                        value=name,
+                        category=category,
                         source=hit.location.source,
                         record=record,
-                        strategy_override="substring",
+                        strategy_override="substring" if category is FindingCategory.USER_IDENTITY else None,
                     )
         # Extract inner body lines from PEM blocks so partial key leaks are caught too.
         if hit.category in (FindingCategory.PRIVATE_KEY, FindingCategory.UNCLOSED_BLOCK):
@@ -1326,97 +1385,147 @@ def _collect_finding_targets(
 
 
 class _TargetAutomaton:
-    """Exact multi-pattern prefilter with a C-level common-prefix fast path."""
+    """Exact text prefilter using short values and grouped four-character anchors."""
 
-    __slots__ = ("_edges", "_fail", "_out", "_targets", "_anchor_groups")
+    __slots__ = (
+        "_targets",
+        "_anchor_groups",
+        "_short_targets",
+        "_short_first_characters",
+        "_short_lengths",
+        "_short_automaton",
+        "_case_insensitive_indices",
+    )
 
     def __init__(self, targets: Sequence[_SensitiveTarget]) -> None:
         self._targets = tuple(targets)
         anchor_groups: dict[str, dict[int, dict[str, list[int]]]] = {}
-        anchorable = True
+        short_targets: dict[str, list[int]] = {}
+        case_insensitive_indices = []
         for idx, target in enumerate(self._targets):
             value = target.value
+            if target.category in (FindingCategory.EMAIL, FindingCategory.HOST):
+                case_insensitive_indices.append(idx)
             if len(value) < 4:
-                anchorable = False
-                break
+                short_targets.setdefault(value, []).append(idx)
+                continue
             by_length = anchor_groups.setdefault(value[:4], {})
             by_value = by_length.setdefault(len(value), {})
             by_value.setdefault(value, []).append(idx)
 
-        # Common prefixes let str.find perform the full text scan in C. When
-        # the prefix set is small, exact length-bucket lookups retain every
-        # overlapping match while avoiding the per-character Python automaton.
-        if anchorable and len(anchor_groups) <= 64:
-            self._edges = None
-            self._fail = None
-            self._out = None
-            self._anchor_groups = anchor_groups
-            return
+        self._anchor_groups = anchor_groups
+        self._short_targets = short_targets
+        if len(short_targets) >= _SHORT_FIND_GROUP_MIN_TARGETS:
+            self._short_first_characters = frozenset(value[0] for value in short_targets)
+            self._short_lengths = tuple(sorted({len(value) for value in short_targets}))
+        else:
+            self._short_first_characters = None
+            self._short_lengths = ()
+        self._short_automaton: tuple[
+            list[dict[str, int]], list[int], list[list[int]]
+        ] | None = None
+        self._case_insensitive_indices = tuple(case_insensitive_indices)
 
-        self._anchor_groups = None
-        edges: list[dict[str, int]] = [{}]
-        fail: list[int] = [0]
-        out: list[list[int]] = [[]]
+    def _short_automaton_hits(self, text: str) -> set[int]:
+        if self._short_automaton is None:
+            edges: list[dict[str, int]] = [{}]
+            fail = [0]
+            out: list[list[int]] = [[]]
+            for value, indices in self._short_targets.items():
+                state = 0
+                for character in value:
+                    next_state = edges[state].get(character)
+                    if next_state is None:
+                        next_state = len(edges)
+                        edges[state][character] = next_state
+                        edges.append({})
+                        fail.append(0)
+                        out.append([])
+                    state = next_state
+                out[state].extend(indices)
 
-        for idx, target in enumerate(self._targets):
-            state = 0
-            for ch in target.value:
-                nxt = edges[state].get(ch)
-                if nxt is None:
-                    nxt = len(edges)
-                    edges[state][ch] = nxt
-                    edges.append({})
-                    fail.append(0)
-                    out.append([])
-                state = nxt
-            out[state].append(idx)
+            queue = deque(edges[0].values())
+            while queue:
+                current = queue.popleft()
+                for character, next_state in edges[current].items():
+                    queue.append(next_state)
+                    failure = fail[current]
+                    while failure and character not in edges[failure]:
+                        failure = fail[failure]
+                    fail[next_state] = edges[failure].get(character, 0)
+                    out[next_state].extend(out[fail[next_state]])
+            self._short_automaton = edges, fail, out
 
-        queue: deque[int] = deque()
-        for nxt in edges[0].values():
-            queue.append(nxt)
-
-        while queue:
-            cur = queue.popleft()
-            for ch, nxt in edges[cur].items():
-                queue.append(nxt)
-                fb = fail[cur]
-                while fb and ch not in edges[fb]:
-                    fb = fail[fb]
-                fail[nxt] = edges[fb].get(ch, 0)
-                if out[fail[nxt]]:
-                    out[nxt].extend(out[fail[nxt]])
-
-        self._edges = edges
-        self._fail = fail
-        self._out = out
+        edges, fail, out = self._short_automaton
+        hits: set[int] = set()
+        state = 0
+        for character in text:
+            while state and character not in edges[state]:
+                state = fail[state]
+            state = edges[state].get(character, 0)
+            if out[state]:
+                hits.update(out[state])
+        return hits
 
     def _raw_hits(self, text: str) -> set[int]:
         hits: set[int] = set()
-        if self._anchor_groups is not None:
-            for anchor, by_length in self._anchor_groups.items():
+        if self._short_first_characters is None:
+            for value, indices in self._short_targets.items():
+                if value in text:
+                    hits.update(indices)
+        else:
+            present_first_characters = self._short_first_characters.intersection(text)
+            if len(present_first_characters) > _SHORT_AUTOMATON_MIN_PRESENT_CHARACTERS:
+                # Build a trie only when repeated finds would lose to one text scan.
+                hits.update(self._short_automaton_hits(text))
+            else:
+                for first_character in present_first_characters:
+                    position = text.find(first_character)
+                    while position >= 0:
+                        for length in self._short_lengths:
+                            hits.update(self._short_targets.get(text[position : position + length], ()))
+                        position = text.find(first_character, position + 1)
+
+        if not self._anchor_groups:
+            return hits
+
+        # C-level anchor searches win for moderate prefix sets. For larger sets,
+        # index text anchors once instead of rescanning the full text per prefix.
+        use_text_anchor_index = len(self._anchor_groups) > _MAX_ANCHOR_FIND_GROUPS
+        if use_text_anchor_index:
+            if len(text) < 4:
+                return hits
+            present_anchors = {
+                text[position : position + 4]
+                for position in range(len(text) - 3)
+            }
+        else:
+            present_anchors = self._anchor_groups
+        for anchor, by_length in self._anchor_groups.items():
+            if anchor not in present_anchors:
+                continue
+            if use_text_anchor_index:
+                for by_value in by_length.values():
+                    for value, indices in by_value.items():
+                        if value in text:
+                            hits.update(indices)
+            else:
                 position = text.find(anchor)
                 while position >= 0:
                     for length, values in by_length.items():
-                        hits.update(values.get(text[position:position + length], ()))
+                        hits.update(values.get(text[position : position + length], ()))
                     position = text.find(anchor, position + 1)
-            return hits
-
-        state = 0
-        for char in text:
-            while state and char not in self._edges[state]:
-                state = self._fail[state]
-            state = self._edges[state].get(char, 0)
-            if self._out[state]:
-                hits.update(self._out[state])
         return hits
 
     def match_indices(self, text: str) -> list[int]:
         if not text or not self._targets:
             return []
         raw_hits = self._raw_hits(text)
+        candidates = sorted(raw_hits.union(self._case_insensitive_indices))
         folded = None
         matched = []
-        for index, target in enumerate(self._targets):
+        for index in candidates:
+            target = self._targets[index]
             if target.category in (FindingCategory.EMAIL, FindingCategory.HOST):
                 if folded is None:
                     folded = _ascii_lower_view(text)
@@ -1536,6 +1645,55 @@ def _output_secret_issues(
             )
 
 
+def _name_residuals(
+    targets: Sequence[_SensitiveTarget], names: Collection[str], allowed_modules: Collection[str],
+) -> Iterator[IssueRef]:
+    """Check variable identifiers independently of approved module token masks."""
+    values = set(names)
+    visible = [t for t in targets if not (t.module_evidence and t.value in allowed_modules)]
+    yield from _text_residuals(
+        [t for t in visible if t.strategy != "short_structured"], "\n".join(names), (), values,
+    )
+    for target in visible:
+        if target.strategy == "short_structured" and target.value in values:
+            yield IssueRef("structured_short_residual", "privacy", "fail",
+                           source=target.source, record=target.record, category=target.category)
+
+
+def verify_brief_values(
+    sources: Sequence[Source],
+    raw_text: str,
+    names: Sequence[str],
+    *,
+    allowed_modules: Collection[str] = (),
+    diagnostic_numbers: Collection[int] = (),
+    request_bindings: Sequence[tuple[int, int, str | int]] = (),
+) -> tuple[IssueRef, ...]:
+    """Inspect variable cells after strict validation of the entire brief grammar.
+
+    The only variable strings are plain ASCII event or module identifiers. All
+    other bytes have already been matched to fixed copy, bounded diagnostic
+    integers or exact source coordinates. Do not apply this to free-form text.
+    An approved module is exempt only as a module, never as a credential.
+    """
+    targets, unclosed = _extract_targets_from_sources(
+        sources, request_bindings=request_bindings, allowed_modules=allowed_modules,
+    )
+    # A status or code line may legitimately equal a short request ID. A
+    # protected credential with the same value is never authorized by that.
+    numbers = set(diagnostic_numbers)
+    if numbers:
+        for target in targets:
+            if target.category in HIGH_RISK_CATEGORIES and target.number in numbers:
+                return (IssueRef("brief_credential_collision", "privacy", "fail",
+                                 source=target.source, record=target.record, category=target.category),)
+    issues = list(_name_residuals(targets, names, allowed_modules))
+    issues.extend(_output_secret_issues((), raw_text, names))
+    if unclosed:
+        issues.append(IssueRef("source_unclosed_high_risk_block", "privacy", "review"))
+    return tuple(issues)
+
+
 def verify_privacy_residuals(
     sources: Sequence[Source],
     parsed_candidate: ParsedExternalCandidate,
@@ -1544,6 +1702,7 @@ def verify_privacy_residuals(
     request_fields: Collection[str] = DEFAULT_REQUEST_FIELDS,
     allowed_basenames: Collection[str] = (),
     extra_targets: Sequence[tuple[str, FindingCategory]] = (),
+    question: str = "",
     allowed_missing_modules: Collection[str] = (),
     request_adapted: Mapping[int, AdapterResult] | None = None,
 ) -> PrivacyVerificationResult:
@@ -1579,8 +1738,19 @@ def verify_privacy_residuals(
             request_fields=request_fields,
             allowed_basenames=allowed_basenames,
             request_adapted=request_adapted,
+            allowed_modules=allowed_missing_modules,
         )
-    seen = {(t.value, t.strategy) for t in targets} if extra_targets else set()
+    seen = (
+        {(t.value, t.strategy, t.category, t.module_evidence) for t in targets}
+        if extra_targets or question else set()
+    )
+    if question:
+        # A local title can introduce identities absent from every log. Apply
+        # the same component checks and basename policy as for source text.
+        secrets = detect_high_risk_in_text(question)
+        entities = detect_entities_in_text(question, allowed_basenames=allowed_basenames)
+        for hit in secrets + entities:
+            _collect_finding_targets(hit, question, targets, seen)
     for raw_val, cat in extra_targets:
         _add_target(targets, seen, value=raw_val, category=cat, source=1, record=1)
 
@@ -1595,6 +1765,11 @@ def verify_privacy_residuals(
         scalars=scalars if need_scalars else None,
     )
     issues = list(_text_residuals(text_targets, masked, decoded, scalars))
+    if authorized_modules:
+        published = {name for record in parsed_candidate.records
+                     if type(name := record.fields.get("missing_module")) is str and name in authorized_modules}
+        if published:
+            issues.extend(_name_residuals(targets, published, authorized_modules))
     if short:
         issues.extend(_short_residuals(short, parsed_candidate, short_views, authorized_modules, scalars))
     residual_hits = sum(issue.severity == "fail" for issue in issues)

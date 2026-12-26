@@ -18,9 +18,11 @@ from typing import TYPE_CHECKING, Collection, Mapping, Protocol, Sequence
 
 if TYPE_CHECKING:
     import tkinter as tk
+    from .brief_desktop import BriefPreview, BriefWindow
 
 from .adapter_jsonl import RequestJSONLConfig, adapt_jsonl_source
 from .contracts import (
+    physical_lines,
     AuditReport,
     ContractError,
     EnvelopeFormat,
@@ -33,17 +35,22 @@ from .contracts import (
     QueryKind,
     ShareRecord,
     MAX_SOURCES,
+    MAX_TOTAL_INPUT_BYTES,
     PolicyAction,
     SectionStatus,
     Source,
     TextSpan,
     RecordKind,
     parse_candidate_bytes,
+    validate_source_batch,
 )
 from .demo_sample import BUNDLED_CASE504_DIR, DEMO_ALLOWED_BASENAMES, DEMO_QUESTION
+from .desktop_layout import fit_window
 from .desktop_proto import ClipboardAdapter, FilePickerAdapter
-from .ingest import file_input, paste_input, read_sources
+from .detect_entities import is_request_identifier
+from .ingest import SOURCE_ENCODINGS, file_input, paste_input, read_sources
 from .policy import HIGH_RISK_CATEGORIES, ManualAnnotation
+from .query_guidance import HTTP_GAPS, HTTP_ID_GAPS, MODULE_GAP, at_source, http_gap_guidance
 from .safe_io import ensure_output_not_input, write_exclusive_bytes
 from .service import AuditOutcome, PrepareOutcome, PrepareSession, PrepareToken, VerifiedSnapshot
 from .candidate_parser import ParsedCandidateRecord
@@ -161,7 +168,7 @@ def _guess_kind_for_path(path: Path, text: str) -> InputKind:
     # Pasted request logs have no filename suffix.  Detect JSONL conservatively
     # from the first non-empty lines so the visible HTTP query controls use the
     # same request adapter as an explicitly selected .jsonl file.
-    non_empty = [line for line in text.splitlines() if line.strip()]
+    non_empty = [line for line in physical_lines(text) if line.strip()]
     if non_empty:
         try:
             decoded = [json.loads(line) for line in non_empty[:3]]
@@ -172,7 +179,7 @@ def _guess_kind_for_path(path: Path, text: str) -> InputKind:
     return InputKind.TERMINAL_TEXT
 
 
-def _build_actionable_issue(issue: IssueRef) -> ActionableIssue:
+def _build_actionable_issue(issue: IssueRef, query_kind: QueryKind = QueryKind.DEFAULT) -> ActionableIssue:
     high_risk = issue.category in HIGH_RISK_CATEGORIES if issue.category is not None else False
     can_remove = (
         not high_risk
@@ -194,8 +201,12 @@ def _build_actionable_issue(issue: IssueRef) -> ActionableIssue:
         guidance = f"{loc_prefix} 命中高风险敏感项（{issue.code}）：必须完整移除，禁止一键忽略。".strip()
     elif can_remove:
         guidance = f"{loc_prefix} 含未支持/未覆盖文本（{issue.code}）：可手动删除该段后重新核验。".strip()
-    elif issue.code in {"no_valid_original_query_results", "empty_request_id"}:
-        guidance = f"{loc_prefix} 缺少有效请求关联键（{issue.code}）：请确认字段归属或补充含请求号的日志。".strip()
+    elif issue.code in HTTP_GAPS:
+        guidance = http_gap_guidance(issue)
+    elif issue.code == "query_evidence_missing" and query_kind is QueryKind.MISSING_MODULE:
+        guidance = at_source(issue, MODULE_GAP)
+    elif issue.code == "no_valid_original_query_results":
+        guidance = "没有找到完整的请求关联。请核对状态码、请求标识和应用记录。"
     elif issue.section == "utility":
         guidance = f"{loc_prefix} 线索关联或诊断字段核验未通过（{issue.code}）：请检查来源对应关系。".strip()
     else:
@@ -224,7 +235,7 @@ def _http_clues(
         record.fields["request"] for record in records
         if record.kind == RecordKind.REQUEST_GATEWAY
         and record.fields.get("status") == target
-        and type(record.fields.get("request")) in (str, int)
+        and is_request_identifier(record.fields.get("request"))
     }
     for record in records:
         if record.kind not in (RecordKind.REQUEST_RECORD, RecordKind.REQUEST_APP):
@@ -234,7 +245,7 @@ def _http_clues(
         request = fields.get("request")
         linked = (
             record.kind == RecordKind.REQUEST_APP and status is None
-            and type(request) in (str, int) and request in requests
+            and is_request_identifier(request) and request in requests
         )
         if type(line) is int and (status == target or linked):
             yield record.source, line, fields.get("event") or fields.get("error") or "HTTP 关联事件"
@@ -421,6 +432,10 @@ class DesktopAppController:
         self._raw_view_visible = False
         self._set_sources((), ())
         where = f"来源 {source_index}" if source_index is not None else "来源集合"
+        if code in {'invalid_utf8', 'source_bom_required', 'source_encoding_mismatch'}:
+            return self._invalidate_ui(
+                f'{where} 编码不匹配（{code}）· 旧快照已作废。默认读取 UTF-8，其他格式请用“按编码打开”。'
+            )
         return self._invalidate_ui(
             f"{where} 输入内容无效或超过限制（{code}）· 旧快照已作废，请修正后重试"
         )
@@ -457,7 +472,7 @@ class DesktopAppController:
                 f"记录 {report.metrics.parsed_records} / 未覆盖 {report.metrics.uncovered_segments}"
             )
             issues = tuple(
-                _build_actionable_issue(issue)
+                _build_actionable_issue(issue, self.query.kind)
                 for issue in report.issues
                 if issue.severity != "info"
             )
@@ -492,10 +507,15 @@ class DesktopAppController:
             )
         next_step = ""
         if report is not None and report.exit_code == ExitCode.REVIEW:
-            if self._session.query.kind is QueryKind.HTTP_STATUS:
+            gap = next((i for i in issues if i.code in HTTP_GAPS or (
+                self.query.kind is QueryKind.MISSING_MODULE and i.code == "query_evidence_missing"
+            )), None)
+            if gap is not None:
+                next_step = gap.guidance
+            elif self._session.query.kind is QueryKind.HTTP_STATUS:
                 next_step = "请检查状态码是否与日志匹配，再重新核验。"
             elif self._session.query.kind is QueryKind.MISSING_MODULE:
-                next_step = "请确认模块名已在本地允许清单中授权，或删除未覆盖段后重新核验。"
+                next_step = MODULE_GAP
             else:
                 next_step = "请补充或修正本地线索后重新核验，再导出。"
 
@@ -566,6 +586,7 @@ class DesktopAppController:
         *,
         declared_kinds: Sequence[InputKind] | None = None,
         run_verify: bool = False,
+        encoding: str = 'utf-8',
     ) -> DesktopViewState:
         """Load explicitly selected files via FilePickerAdapter + bounded ingest."""
         if self._file_picker is None:
@@ -585,6 +606,7 @@ class DesktopAppController:
             sources = read_sources(
                 [file_input(path) for path in paths],
                 question="" if self._session.question_error else self._session.question,
+                encoding=encoding,
             )
             kinds = list(declared_kinds or ())
             if len(kinds) == 1:
@@ -595,7 +617,8 @@ class DesktopAppController:
                 if kind is InputKind.UNKNOWN:
                     kind = _guess_kind_for_path(path, src.raw_text)
                 built.append(replace(src, declared_kind=kind))
-            entries = tuple(SourceEntry(f"已选来源 {i}", path) for i, path in enumerate(paths, 1))
+            suffix = f' · {encoding.upper()} 转 UTF-8' if encoding != 'utf-8' else ''
+            entries = tuple(SourceEntry(f"已选来源 {i}{suffix}", path) for i, path in enumerate(paths, 1))
             self._set_sources(built, entries)
         except ContractError as exc:
             return self._clear_sources_after_ingest_error(exc.code, source_index=exc.source)
@@ -786,7 +809,7 @@ class DesktopAppController:
                 fields = record.public_fields
                 scope = source_scopes.get(source.source_id, "shared")
                 request = record.resolved_fields.get("request")
-                key = (scope, request) if request is not None else None
+                key = (scope, request) if is_request_identifier(request) else None
                 status = fields.get("status")
                 if status == target_status and "event" not in fields and "line" not in fields and key is not None:
                     targets.add(key)
@@ -823,13 +846,17 @@ class DesktopAppController:
                 return 0
             if issue.severity == "fail":
                 return {"privacy": 1, "utility": 2}.get(issue.section, 3)
-            return 4 if issue.severity == "review" else 5
+            if issue.code in HTTP_GAPS or issue.code == "query_evidence_missing":
+                return 4
+            return 5 if issue.severity == "review" else 6
 
         issue = min(issues, key=priority)
         location = _issue_location(issue)
         if issue.section == "privacy" and issue.severity == "fail":
             return f"{location + ' · ' if location else ''}隐私残留拦截（{issue.code}）· 候选含有不应公开的内容。"
         if issue.section == "utility" and issue.severity == "fail":
+            if outcome.source_gap and outcome.source_gap.code in HTTP_ID_GAPS:
+                return at_source(issue, "候选记录与原文不符。") + http_gap_guidance(outcome.source_gap)
             if self.query.kind is not QueryKind.MISSING_MODULE:
                 difference = self._http_difference(outcome, issue.code)
                 if difference:
@@ -837,7 +864,11 @@ class DesktopAppController:
             return f"{location + ' · ' if location else ''}关联线索与来源期望不符（{issue.code}）。"
         if issue.section == "coverage" and issue.severity == "error":
             return f"{location + ' · ' if location else ''}候选格式错误（{issue.code}）。"
+        if issue.code in HTTP_GAPS:
+            return http_gap_guidance(issue)
         if self._session.query.kind is QueryKind.MISSING_MODULE:
+            if issue.code == "query_evidence_missing":
+                return at_source(issue, MODULE_GAP)
             return f"{location + ' · ' if location else ''}缺包线索核验未通过（{issue.code}）。"
         return f"{location + ' · ' if location else ''}候选需复核（{issue.code}）。"
 
@@ -1031,6 +1062,11 @@ class DesktopAppController:
             return ExportResult(False, "save", "no_retry_target", "无待重试的保存目标。", False)
         return self.save_verified_snapshot(chosen, opener=opener)
 
+    def brief_preview(self) -> BriefPreview:
+        from .brief_desktop import BriefPreview
+
+        return BriefPreview(self._session, [entry.path for entry in self._source_entries()], self._clipboard)
+
     def clear(self) -> DesktopViewState:
         self._session.clear()
         return self._state
@@ -1067,6 +1103,89 @@ class _TkDispatcher:
             self._root.after_cancel(self._timer)
 
 
+class _PasteWindow:
+    """Collect one deliberate paste. No source edits or clipboard reads when opening."""
+
+    def __init__(self, root: tk.Tk, controller: DesktopAppController) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        self._session = session = controller.session
+        self._revision = session.input_revision, session.policy_revision
+        self._controller = controller
+        self._closed = False
+        window = self.window = tk.Toplevel(root)
+        window.title('TraceVeil · 新增粘贴来源')
+        fit_window(window, (650, 410), (490, 320))
+        window.transient(root)
+        window.protocol('WM_DELETE_WINDOW', self.close)
+        window.bind('<Escape>', lambda _: self.close())
+        top = ttk.Frame(window, padding=(14, 12, 14, 6))
+        top.pack(fill='x')
+        number = 1 if session.synthetic_demo else len(session.sources) + 1
+        ttk.Label(top, text=f'新增来源 S{number}', font=('Microsoft YaHei UI', 12, 'bold')).pack(side='left')
+        self.kind = tk.StringVar(window, value='自动识别')
+        self.selector = ttk.Combobox(top, textvariable=self.kind, width=20, state='readonly',
+            values=('自动识别', *(k.value for k in InputKind if k is not InputKind.UNKNOWN)))
+        self.selector.pack(side='right')
+        warning = ('添加后将替换合成示例。' if session.synthetic_demo else '添加后现有核验结论将失效。')
+        ttk.Label(window, text='请手动粘贴一份日志或堆栈。' + warning + '原文仅在本机显示。',
+                  padding=(14, 3), justify='left', wraplength=440).pack(fill='x')
+        actions = ttk.Frame(window, padding=(14, 8, 14, 12))
+        actions.pack(side='bottom', fill='x')
+        self.confirm = ttk.Button(actions, text='添加来源', command=self.submit)
+        self.confirm.pack(side='right')
+        ttk.Button(actions, text='取消', command=self.close).pack(side='right', padx=6)
+        self.problem = tk.StringVar(window)
+        ttk.Label(window, textvariable=self.problem, foreground='#9d3024', padding=(14, 0),
+                  wraplength=430, justify='left').pack(side='bottom', fill='x')
+        area = ttk.Frame(window, padding=(14, 6))
+        area.pack(fill='both', expand=True)
+        self.text = _TkView._text_area(area, editable=True)
+        self.text.focus_set()
+        window.grab_set()
+
+    @property
+    def current(self) -> bool:
+        return not self._closed and self._revision == (self._session.input_revision, self._session.policy_revision)
+
+    def submit(self) -> None:
+        if not self.current:
+            self.close()
+            return
+        if self.text.compare('end-1c', '>', f'1.0+{MAX_TOTAL_INPUT_BYTES}c'):
+            self.problem.set('超过输入上限。请缩小日志范围。')
+            return
+        content = self.text.get('1.0', 'end-1c')
+        if not content.strip():
+            self.problem.set('请先粘贴内容。')
+            return
+        session = self._session
+        prior = () if session.synthetic_demo else session.sources
+        question = '' if session.synthetic_demo or session.question_error else session.question
+        # Validate the entire batch before committing. A malformed new paste must
+        # not clear sources the user has already explicitly selected.
+        try:
+            source, = read_sources([paste_input(content)])
+            kind = (_guess_kind_for_path(Path('input.txt'), content) if self.kind.get() == '自动识别'
+                    else InputKind(self.kind.get()))
+            source = replace(source, source_id=len(prior) + 1, declared_kind=kind, label=f'source-{len(prior) + 1}')
+            validate_source_batch((*prior, source), question=question)
+        except (ContractError, ValueError):
+            self.problem.set('无法添加。请检查输入类型、编码及长度，单行限 1 MiB，合计限 2 MiB。')
+            return
+        self.close()
+        self._controller.set_raw_view_visible(False)
+        self._controller.add_pasted_source(content, declared_kind=kind)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.window.winfo_exists():
+            self.window.destroy()
+
+
 class _TkView:
     def __init__(self, root: tk.Tk, save_picker: Callable[[], Path | str | None] | None) -> None:
         import tkinter as tk
@@ -1075,6 +1194,7 @@ class _TkView:
         self.root = root
         self._save_picker = save_picker
         self._updating = False
+        self._brief: BriefWindow | None = None
         self.controller: DesktopAppController
         self.banner_var = tk.StringVar(value="")
         self.privacy_var = tk.StringVar(value="")
@@ -1084,102 +1204,243 @@ class _TkView:
         self.question_var = tk.StringVar(value="")
         self.kind_var = tk.StringVar(value=InputKind.UNKNOWN.value)
 
+        self._details = None
+        self._draft: _PasteWindow | None = None
         self._toolbar()
-        ttk.Label(root, textvariable=self.banner_var, padding=(10, 4)).pack(fill="x")
+        self._banner = ttk.Label(root, textvariable=self.banner_var, foreground='#145449', justify='left',
+                                 padding=(14, 5), wraplength=850)
+        self._banner.pack(fill='x')
         self._editors()
-        bottom = ttk.Frame(root, padding=8)
-        bottom.pack(fill="x")
-        self.review_list = tk.Listbox(bottom, height=4, exportselection=False)
-        self.review_list.pack(fill="x", pady=(0, 4))
-        ttk.Label(bottom, textvariable=self.privacy_var).pack(anchor="w")
-        ttk.Label(bottom, textvariable=self.utility_var).pack(anchor="w")
-        ttk.Label(bottom, textvariable=self.coverage_var).pack(anchor="w")
-        ttk.Label(bottom, textvariable=self.clipboard_notice_var).pack(anchor="w")
+        self._footer()
 
     def _toolbar(self) -> None:
+        import tkinter as tk
         from tkinter import ttk
 
-        top_bar = ttk.Frame(self.root, padding=8)
-        top_bar.pack(fill="x")
-        row_one = ttk.Frame(top_bar)
-        row_one.pack(fill="x")
-        row_two = ttk.Frame(top_bar)
-        row_two.pack(fill="x", pady=(4, 0))
-        row_three = ttk.Frame(top_bar)
-        row_three.pack(fill="x", pady=(4, 0))
-        ttk.Label(row_one, text="输入类型").pack(side="left", padx=(4, 0))
-        self.kind_combo = ttk.Combobox(
-            row_one, textvariable=self.kind_var, values=tuple(kind.value for kind in InputKind),
-            state="readonly", width=18,
-        )
-        self.kind_combo.pack(side="left", padx=4)
+        # Keep the two primary actions visible, even on a short projector display.
+        head = tk.Frame(self.root, background='#113c3b', padx=14, pady=9)
+        head.pack(fill='x')
+        tk.Label(head, text='TraceVeil', font=('Segoe UI', 16, 'bold'), fg='#f1fffa', bg='#113c3b').pack(side='left')
+        tk.Label(head, text='本机核验   /   离线处理', font=('Microsoft YaHei UI', 9),
+                 fg='#aee4cc', bg='#113c3b').pack(side='left', padx=16)
+        self.brief_btn = ttk.Button(head, text='AI / Issue 摘要', command=self._open_brief, padding=(13, 4))
+        self.brief_btn.pack(side='right')
+        self.demo_btn = ttk.Button(head, text='加载 504 合成示例', command=lambda: self.controller.load_demo(),
+                                   padding=(10, 4))
+        self.demo_btn.pack(side='right', padx=9)
+        self._inputs = ttk.Frame(self.root, padding=(10, 9, 10, 0))
+        self._inputs.pack(fill='x')
+        row = self._inputs
+        ttk.Label(row, text='输入类型').pack(side='left', padx=(4, 3))
+        self.kind_combo = ttk.Combobox(row, textvariable=self.kind_var, values=tuple(kind.value for kind in InputKind),
+                                       state='readonly', width=18)
+        self.kind_combo.pack(side='left', padx=4)
+        self._action(row, '选择文件', self._pick_files)
+        self.encoding_btn = ttk.Menubutton(row, text='按编码打开', width=-6)
+        self.encoding_menu = tk.Menu(self.encoding_btn, tearoff=False)
+        for encoding in SOURCE_ENCODINGS[1:]:
+            label = {'utf-8-sig': 'UTF-8 带 BOM', 'utf-16': 'UTF-16 带 BOM'}.get(encoding, encoding.upper())
+            self.encoding_menu.add_command(label=label, command=lambda enc=encoding: self._pick_files(enc))
+        self.encoding_btn.configure(menu=self.encoding_menu)
+        self.encoding_btn.pack(side='left', padx=3)
+        self.paste_btn = self._action(row, '新增粘贴来源', self._paste)
+        self._action(row, '移除当前来源', self._remove)
+        self._action(row, '清空', lambda: self.controller.clear(), side='right')
+        self._action(row, '重新核验', lambda: self.controller.run_prepare_async(), side='right')
 
-        def button(row: object, label: str, command: Callable[[], object]) -> ttk.Button:
-            widget = ttk.Button(row, text=label, command=command)
-            widget.pack(side="left", padx=4)
-            return widget
+    @staticmethod
+    def _action(row, label, command, *, side='left'):
+        from tkinter import ttk
 
-        button(row_one, "选择文件", self._pick_files)
-        button(row_one, "新增粘贴来源", self._paste)
-        button(row_one, "移除当前来源", self._remove)
-        button(row_two, "手动删除选中段", self._apply_issue)
-        button(row_two, "附加遮盖选中段", self._mask)
-        self.save_btn = button(row_two, "另存已验文件", self._save_verified)
-        self.retry_btn = button(row_two, "重试上次导出", lambda: self.controller.retry_last_export())
-        button(row_two, "加载 504 合成示例", lambda: self.controller.load_demo())
-        button(row_two, "重新核验", lambda: self.controller.run_prepare_async())
-        button(row_three, "按需查看/隐藏原文", lambda: self.controller.set_raw_view_visible(not self.controller.state.raw_view_visible))
-        self.copy_btn = button(row_three, "复制已验快照", lambda: self.controller.copy_verified_snapshot())
-        button(row_three, "清空", lambda: self.controller.clear())
+        widget = ttk.Button(row, text=label, command=command, width=-6, padding=(7, 3))
+        widget.pack(side=side, padx=3)
+        return widget
+
+    def _footer(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        # Pack before the expanding editors so the verdicts cannot fall off the bottom.
+        self.bottom = bottom = ttk.Frame(self.root, padding=(13, 3, 13, 7))
+        bottom.pack(side='bottom', fill='x', before=self.panes)
+        self.check_bar = checks = ttk.Frame(bottom)
+        checks.pack(fill='x', pady=(0, 4))
+        self.check_labels = []
+        for variable in (self.privacy_var, self.utility_var, self.coverage_var):
+            label = tk.Label(checks, textvariable=variable, anchor='w', padx=10, pady=5, width=1,
+                             font=('Microsoft YaHei UI', 9, 'bold'))
+            label.pack(side='left', expand=True, fill='x', padx=(0, 5))
+            self.check_labels.append(label)
+        self.details_btn = self._action(checks, '核验详情…', self._show_details, side='right')
+        self._review = ttk.Frame(bottom)
+        self.review_list = tk.Listbox(self._review, height=2, exportselection=False, relief='flat',
+                                      background='#fff5e9', foreground='#7d391a', borderwidth=0)
+        scroll = ttk.Scrollbar(self._review, command=self.review_list.yview)
+        scroll.pack(side='right', fill='y')
+        self.review_list.configure(yscrollcommand=scroll.set)
+        self.review_list.pack(fill='x', expand=True)
+        self._notice = ttk.Label(bottom, textvariable=self.clipboard_notice_var, wraplength=840,
+                                 justify='left', foreground='#445f5c')
+        self._notice.pack(fill='x')
+        bottom.bind('<Configure>', self._fit_footer)
+
+    def _fit_footer(self, event) -> None:
+        width = max(220, event.width - 38)
+        self._notice.configure(wraplength=width)
+        self._banner.configure(wraplength=width)
+
+    def _show_details(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        if self._details is not None and self._details.winfo_exists():
+            self._details.lift()
+            return
+        state = self.controller.state
+        details = self._details = tk.Toplevel(self.root)
+        details.title('TraceVeil · 本机核验详情')
+        fit_window(details, (680, 460), (410, 300))
+        details.transient(self.root)
+        details.bind('<Escape>', lambda _: details.destroy())
+        ttk.Label(details, text='本机核验详情', padding=(14, 9), font=('Microsoft YaHei UI', 13, 'bold')).pack(anchor='w')
+        ttk.Button(details, text='关闭', command=details.destroy).pack(side='bottom', pady=10)
+        area = ttk.Frame(details, padding=(14, 0))
+        area.pack(fill='both', expand=True)
+        scroll = ttk.Scrollbar(area)
+        scroll.pack(side='right', fill='y')
+        text = tk.Text(area, wrap='char', background='#f2f6f7', foreground='#142f38', relief='flat',
+                       font=('Microsoft YaHei UI', 10), padx=12, pady=10, exportselection=False,
+                       yscrollcommand=scroll.set)
+        text.pack(fill='both', expand=True)
+        scroll.configure(command=text.yview)
+        text.tag_configure('heading', foreground='#086453', font=('Microsoft YaHei UI', 10, 'bold'), spacing1=8)
+        for title, value in (('核验条件', state.query_summary), ('隐私', state.privacy_summary),
+                             ('线索', state.utility_summary), ('覆盖', state.coverage_summary),
+                             ('保留线索', '\n'.join(state.retained_clues) or '无'), ('首次差异', state.first_difference),
+                             ('下一步', state.next_step_guidance or '分享前请人工复核。')):
+            text.insert('end', title + '\n', 'heading')
+            text.insert('end', value + '\n')
+        text.configure(state='disabled')
+
+    def _open_brief(self) -> None:
+        from .brief_desktop import BriefWindow
+
+        if self._brief and self._brief.preview.current:
+            self._brief.window.lift()
+            return
+        self._brief = BriefWindow(self.root, self.controller.brief_preview(), self.controller._dispatcher, self._save_picker)
 
     def _editors(self) -> None:
         import tkinter as tk
         from tkinter import ttk
 
-        panes = ttk.PanedWindow(self.root, orient="horizontal")
-        panes.pack(fill="both", expand=True, padx=8, pady=4)
+        self.panes = panes = ttk.PanedWindow(self.root, orient='horizontal')
+        panes.pack(fill='both', expand=True, padx=9, pady=(0, 4))
+        left = ttk.Frame(panes, padding=4)
+        title = ttk.Frame(left)
+        title.pack(fill='x', pady=(0, 5))
+        self.source_title = tk.StringVar(self.root)
+        ttk.Label(title, textvariable=self.source_title, font=('Microsoft YaHei UI', 10, 'bold')).pack(side='left')
+        self.show_raw_btn = self._action(title, '按需查看/隐藏原文',
+            lambda: self.controller.set_raw_view_visible(not self.controller.state.raw_view_visible), side='right')
+        self.source_list = tk.Listbox(left, height=3, width=12, exportselection=False, relief='flat',
+                                      bg='#e4efec', fg='#1c3e3c', selectbackground='#166759', selectforeground='white')
+        self.source_list.pack(fill='x', pady=(0, 5))
+        self.input_hint = tk.StringVar(self.root)
+        ttk.Label(left, textvariable=self.input_hint, foreground='#3a5b55', width=1).pack(fill='x', pady=(0, 4))
+        manual = ttk.Frame(left)
+        manual.pack(fill='x', side='bottom', pady=(6, 0))
+        self.remove_btn = self._action(manual, '手动删除选中段', self._apply_issue)
+        self.mask_btn = self._action(manual, '附加遮盖选中段', self._mask)
+        self.source_text = self._text_area(left, editable=True)
+        panes.add(left, weight=4)
 
-        left_frame = ttk.Frame(panes, padding=4)
-        self.source_list = tk.Listbox(left_frame, height=4, exportselection=False)
-        self.source_list.pack(fill="x", pady=(0, 4))
-        self.source_text = tk.Text(left_frame, wrap="none", height=18)
-        self.source_text.pack(fill="both", expand=True)
-        panes.add(left_frame, weight=1)
+        right = ttk.Frame(panes, padding=4)
+        heading = ttk.Frame(right)
+        heading.pack(fill='x', pady=(0, 4))
+        ttk.Label(heading, text='我要排查什么', font=('Microsoft YaHei UI', 10, 'bold')).pack(side='left')
+        self.query_summary_var = tk.StringVar(value='当前条件：默认 504 最小化')
+        ttk.Label(heading, textvariable=self.query_summary_var, foreground='#065f50').pack(side='right')
+        question = ttk.Frame(right)
+        question.pack(fill='x', pady=(0, 5))
+        ttk.Label(question, text='完整文件标题').pack(side='left', padx=(0, 6))
+        ttk.Entry(question, textvariable=self.question_var).pack(fill='x', expand=True)
+        self.query_mode_var = tk.StringVar(value='default')
+        self.status_var = tk.StringVar(value='504')
+        self.modules_var = tk.StringVar(value='')
+        query_frame = ttk.Frame(right)
+        query_frame.pack(fill='x', pady=(0, 5))
+        self.query_combo = ttk.Combobox(query_frame, textvariable=self.query_mode_var,
+                                        values=('默认（504 最小化）', 'HTTP 状态排查', 'Python 缺包排查'),
+                                        state='readonly', width=16)
+        self.query_combo.pack(side='left')
+        ttk.Label(query_frame, text='状态码').pack(side='left', padx=(6, 1))
+        self.status_entry = ttk.Entry(query_frame, textvariable=self.status_var, width=5)
+        self.status_entry.pack(side='left', padx=2)
+        ttk.Label(query_frame, text='允许模块').pack(side='left', padx=(6, 1))
+        self.modules_entry = ttk.Entry(query_frame, textvariable=self.modules_var, width=8)
+        self.modules_entry.pack(side='left', padx=2, fill='x', expand=True)
+        self.clue_var = tk.StringVar(value='')
+        self.clue_label = ttk.Label(right, textvariable=self.clue_var, foreground='#285d55', padding=(0, 2), width=1)
+        self.clue_label.pack(fill='x', pady=(0, 4))
+        self.clue_label.bind('<Configure>', lambda event: self.clue_label.configure(wraplength=max(160, event.width - 6)))
+        export = ttk.Frame(right)
+        export.pack(side='bottom', fill='x', pady=(6, 0))
+        self.copy_btn = self._action(export, '复制已验快照', lambda: self.controller.copy_verified_snapshot())
+        self.save_btn = self._action(export, '另存已验文件', self._save_verified)
+        self.retry_btn = self._action(export, '重试上次导出', lambda: self.controller.retry_last_export())
+        self.preview_text = self._text_area(right, editable=False)
+        panes.add(right, weight=5)
 
-        right_frame = ttk.Frame(panes, padding=4)
-        question_entry = ttk.Entry(right_frame, textvariable=self.question_var)
-        question_entry.pack(fill="x", pady=(0, 4))
-        self.query_mode_var = tk.StringVar(value="default")
-        self.status_var = tk.StringVar(value="504")
-        self.modules_var = tk.StringVar(value="")
-        ttk.Label(right_frame, text="我要排查什么").pack(anchor="w")
-        self.query_summary_var = tk.StringVar(value="当前条件：默认 504 最小化")
-        ttk.Label(right_frame, textvariable=self.query_summary_var, wraplength=460, justify="left").pack(anchor="w")
-        query_frame = ttk.LabelFrame(right_frame, text="本地查询条件", padding=4)
-        query_frame.pack(fill="x", pady=(0, 4))
-        self.query_combo = ttk.Combobox(
-            query_frame,
-            textvariable=self.query_mode_var,
-            values=("默认（504 最小化）", "HTTP 状态排查", "Python 缺包排查"),
-            state="readonly",
-            width=18,
-        )
-        self.query_combo.pack(side="left")
-        ttk.Label(query_frame, text="状态码").pack(side="left", padx=(6, 1))
-        status_entry = ttk.Entry(query_frame, textvariable=self.status_var, width=6)
-        status_entry.pack(side="left", padx=3)
-        ttk.Label(query_frame, text="允许模块").pack(side="left", padx=(6, 1))
-        modules_entry = ttk.Entry(query_frame, textvariable=self.modules_var, width=24)
-        modules_entry.pack(side="left", padx=3)
-        self.clue_var = tk.StringVar(value="")
-        self.difference_var = tk.StringVar(value="")
-        self.guidance_var = tk.StringVar(value="")
-        ttk.Label(right_frame, textvariable=self.clue_var, wraplength=460, justify="left").pack(fill="x")
-        ttk.Label(right_frame, textvariable=self.difference_var, wraplength=460, justify="left").pack(fill="x")
-        ttk.Label(right_frame, textvariable=self.guidance_var, wraplength=460, justify="left").pack(fill="x")
-        self.preview_text = tk.Text(right_frame, wrap="none", height=18, state="disabled")
-        self.preview_text.pack(fill="both", expand=True)
-        panes.add(right_frame, weight=1)
+    @staticmethod
+    def _text_area(parent, *, editable):
+        import tkinter as tk
+        from tkinter import ttk
+
+        frame = ttk.Frame(parent)
+        frame.pack(fill='both', expand=True)
+        scroll = ttk.Scrollbar(frame)
+        scroll.pack(side='right', fill='y')
+        text = tk.Text(frame, wrap='char', height=6, width=20, state='normal' if editable else 'disabled',
+                       relief='flat', padx=10, pady=9, spacing3=2, background='white' if editable else '#f1f7f5',
+                       foreground='#173833', yscrollcommand=scroll.set, exportselection=False)
+        text.pack(fill='both', expand=True)
+        scroll.configure(command=text.yview)
+        return text
+
+    def _show_status(self, state: DesktopViewState) -> None:
+        if self._details is not None:
+            if self._details.winfo_exists():
+                self._details.destroy()
+            self._details = None
+        colors = {
+            SectionStatus.PASS: ('通过', '#dbf2e7', '#0d5e4d'), SectionStatus.FAIL: ('拦截', '#ffe4de', '#9d3024'),
+            SectionStatus.REVIEW: ('需复核', '#ffefcf', '#805011'), SectionStatus.ERROR: ('出错', '#ffe4de', '#9d3024'),
+            SectionStatus.NA: ('未核验', '#e4eceb', '#465f5d'),
+        }
+        for label, (name, status, var) in zip(self.check_labels, (
+            ('隐私', state.privacy_status, self.privacy_var), ('线索', state.utility_status, self.utility_var),
+            ('覆盖', state.coverage_status, self.coverage_var),
+        ), strict=True):
+            verdict, background, text = colors[status]
+            var.set(f'{name}   ·   {verdict}')
+            label.configure(bg=background, fg=text)
+        if state.actionable_issues:
+            self._review.pack(fill='x', before=self._notice, pady=(0, 4))
+        else:
+            self._review.pack_forget()
+        self.source_title.set(f'本机来源  ·  {len(state.source_labels)} 份' if state.source_labels else '本机来源')
+        self.input_hint.set('在下方粘贴日志，或选择文件载入。' if not state.source_labels else
+                            '原文仅在本机显示，编辑后需重新核验。' if state.raw_view_visible else
+                            '原文已隐藏。切换来源后请重新核验。')
+        if state.retained_clues:
+            count = len(state.retained_clues)
+            lead = (f'保留 {count} 条  ·  ' if count > 1 else '保留线索  ·  ')
+            self.clue_var.set(lead + state.retained_clues[0][:100])
+        elif state.first_difference != '无':
+            self.clue_var.set('首次差异  ·  ' + state.first_difference[:100])
+        else:
+            self.clue_var.set(state.next_step_guidance or '完整文件预览  ·  核验通过后显示。')
 
     def bind(self, controller: DesktopAppController) -> None:
         self.controller = controller
@@ -1199,16 +1460,16 @@ class _TkView:
         if not self._updating:
             apply(var.get())
 
-    def _pick_files(self) -> None:
+    def _pick_files(self, encoding: str = 'utf-8') -> None:
         selected = InputKind(self.kind_var.get())
-        self.controller.select_explicit_files(declared_kinds=None if selected is InputKind.UNKNOWN else [selected])
+        self.controller.select_explicit_files(declared_kinds=None if selected is InputKind.UNKNOWN else [selected],
+                                              encoding=encoding)
 
     def _paste(self) -> None:
-        state = self.controller.state
-        if state.source_labels and not state.raw_view_visible:
+        if self._draft is not None and self._draft.window.winfo_exists():
+            self._draft.window.lift()
             return
-        text = self.source_text.get("1.0", "end-1c")
-        self._add_text(text)
+        self._draft = _PasteWindow(self.root, self.controller)
 
     def _add_text(self, text: str) -> None:
         kind = InputKind(self.kind_var.get())
@@ -1267,7 +1528,7 @@ class _TkView:
         end_line, end_col = (int(part) for part in end_index.split("."))
         if start_line != end_line or end_col <= start_col:
             return
-        raw_lines = self.controller.state.active_raw_text.splitlines(keepends=True)
+        raw_lines = physical_lines(self.controller.state.active_raw_text, keepends=True)
         line_index = start_line - 1
         if line_index < 0 or line_index >= len(raw_lines):
             return
@@ -1309,10 +1570,16 @@ class _TkView:
             self._updating = False
 
     def _render(self, state: DesktopViewState) -> None:
+        if self._draft and not self._draft.current:
+            self._draft.close()
+            self._draft = None
+        self.paste_btn.configure(state='disabled' if state.busy or len(state.source_labels) >= MAX_SOURCES else 'normal')
+        if self._brief and not self._brief.preview.current:
+            self._brief.close()
+            self._brief = None
+        self.brief_btn.configure(state="normal" if state.source_labels and not state.busy else "disabled")
         self.banner_var.set(state.status_banner)
-        self.privacy_var.set(f"隐私 [{state.privacy_status}]: {state.privacy_summary}")
-        self.utility_var.set(f"线索 [{state.utility_status}]: {state.utility_summary}")
-        self.coverage_var.set(f"覆盖 [{state.coverage_status}]: {state.coverage_summary}")
+        self._show_status(state)
         self.clipboard_notice_var.set(state.clipboard_history_notice)
         self.query_mode_var.set({
             "default": "默认（504 最小化）",
@@ -1324,9 +1591,6 @@ class _TkView:
             self.status_var.set(state.status_input_text)
         if self.modules_var.get() != state.modules_input_text:
             self.modules_var.set(state.modules_input_text)
-        self.clue_var.set("保留线索\n" + ("\n".join(state.retained_clues) or "无"))
-        self.difference_var.set("首次差异\n" + state.first_difference)
-        self.guidance_var.set("下一步\n" + state.next_step_guidance)
         if self.question_var.get() != state.question_text:
             self.question_var.set(state.question_text)
         if self.source_text.get("1.0", "end-1c") != state.active_raw_text:
@@ -1338,12 +1602,13 @@ class _TkView:
             state=("normal" if not state.source_labels or state.raw_view_visible else "disabled")
         )
         self.source_list.delete(0, "end")
-        for label in state.source_labels:
-            self.source_list.insert("end", label)
+        for i, label in enumerate(state.source_labels, 1):
+            self.source_list.insert("end", f'S{i}    {label}')
         if state.source_labels:
             self.source_list.selection_clear(0, "end")
             self.source_list.selection_set(state.active_source_index)
             self.source_list.activate(state.active_source_index)
+            self.source_list.see(state.active_source_index)
         if state.source_kinds:
             self.kind_var.set(state.source_kinds[state.active_source_index].value)
         else:
@@ -1388,7 +1653,7 @@ def create_tk_desktop_app(
     if withdraw:
         root.withdraw()
     root.title("TraceVeil V2 · 独立核验工作台")
-    root.geometry("1040x680")
+    fit_window(root, (1040, 680), (830, 520))
 
     active_clipboard: ClipboardAdapter = (
         clipboard if clipboard is not None else TkClipboardAdapter(root)

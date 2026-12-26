@@ -1,0 +1,8 @@
+{
+  "format": "traceveil-http-layout-v1",
+  "request_fields": ["trace.id", "request.id"],
+  "status_field": "http.status_code",
+  "event_field": "error.type",
+  "line_field": "code.lineno",
+  "groups": [1, 1, 2, 2]
+}

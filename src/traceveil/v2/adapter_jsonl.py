@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from json.decoder import scanstring
 
 from .contracts import (
+    physical_lines,
     ContractError, ExitCode, FindingCategory, InputKind, IssueRef, Location, Record, RecordKind,
     SectionResult, SectionStatus, Source, TextSpan, parse_json_object,
 )
@@ -275,7 +276,7 @@ def adapt_jsonl_source(
     if not _valid_config(config):
         return _error_result(source.source_id, "invalid_adapter_config")
 
-    lines = source.raw_text.splitlines(keepends=True)
+    lines = physical_lines(source.raw_text, keepends=True)
     if not lines:
         issue = _review_issue(source.source_id, None, "no_records")
         section = SectionResult("utility", SectionStatus.REVIEW, ("no_records",), 0, 1)
@@ -321,6 +322,8 @@ def adapt_jsonl_source(
             elif type(request_value) not in (str, int):
                 issues.append(_review_issue(source.source_id, record_index, "unsupported_request_id_type"))
             else:
+                # Preserve the typed value and span. Join eligibility is a
+                # separate decision from parsing and read-only privacy scans.
                 if request_span is not None:
                     spans.append(FieldSpan(location, field_name, _span(*request_span)))
                 # Keep the resolved semantic value in a private, typed view.

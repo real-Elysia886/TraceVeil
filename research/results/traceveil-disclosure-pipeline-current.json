@@ -1,0 +1,104 @@
+{
+  "environment": {
+    "python": "3.13.2",
+    "platform": "win32"
+  },
+  "source_bytes": 1048731,
+  "gateway_records": 5059,
+  "app_records": 5059,
+  "calls_per_run": {
+    "python_former": {
+      "adapter_invocations": {
+        "disclosure": 4,
+        "project": 2
+      },
+      "json_decode_calls": {
+        "python_json_object_parse": 30354,
+        "rust_jsonl_batch_calls": 0
+      }
+    },
+    "python_reuse": {
+      "adapter_invocations": {
+        "disclosure": 4,
+        "project": 0
+      },
+      "json_decode_calls": {
+        "python_json_object_parse": 20236,
+        "rust_jsonl_batch_calls": 0
+      }
+    },
+    "rust_parser": {
+      "adapter_invocations": {
+        "disclosure": 4,
+        "project": 0
+      },
+      "json_decode_calls": {
+        "python_json_object_parse": 10118,
+        "rust_jsonl_batch_calls": 1
+      }
+    }
+  },
+  "runs": 12,
+  "candidate_bytes": 177991,
+  "candidate_byte_equality": {
+    "former_python": true,
+    "rust_parser": true
+  },
+  "pipeline_ms": {
+    "python_former": {
+      "median": 1390.115,
+      "min": 994.089,
+      "max": 1524.648
+    },
+    "python_reuse": {
+      "median": 1235.921,
+      "min": 893.997,
+      "max": 1278.493
+    },
+    "rust_parser": {
+      "median": 1204.542,
+      "min": 868.541,
+      "max": 1265.364
+    }
+  },
+  "paired_ms_saved": {
+    "python_reuse_vs_former": {
+      "median": 207.771,
+      "positive_rounds": 11,
+      "rounds": 12
+    },
+    "rust_vs_python_reuse": {
+      "median": 16.269,
+      "positive_rounds": 7,
+      "rounds": 12
+    }
+  },
+  "dense_retry": {
+    "source_bytes": 1048772,
+    "records_per_source": [
+      9149,
+      9149
+    ],
+    "matched_answers": 10000,
+    "candidate_bytes": 34885,
+    "candidate_byte_equality": true,
+    "runs_per_mode": 6,
+    "pipeline_ms": {
+      "python_reuse": {
+        "median": 1669.463,
+        "min": 1163.914,
+        "max": 1682.401
+      },
+      "rust_parser": {
+        "median": 1435.85,
+        "min": 1084.625,
+        "max": 1564.502
+      }
+    },
+    "rust_ms_saved_vs_python_reuse": {
+      "median": 216.173,
+      "positive_rounds": 5,
+      "rounds": 6
+    }
+  }
+}

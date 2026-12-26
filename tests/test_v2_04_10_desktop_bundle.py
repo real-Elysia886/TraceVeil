@@ -14,6 +14,7 @@ from traceveil.v2.desktop_bundle import (
     DESKTOP_ARTIFACT_NAME,
     EVIDENCE_HEADLESS_DOUBLE,
     EVIDENCE_REAL_WINDOWS_TK,
+    run_desktop_entrypoint,
     run_headless_double_smoke,
 )
 from tools.desktop_build import (
@@ -37,6 +38,13 @@ def _run_build_script(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 class V20410DesktopBundleTests(unittest.TestCase):
+    def test_existing_smoke_report_is_left_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            saved = Path(temporary) / 'report.json'
+            saved.write_bytes(b'previous evidence')
+            self.assertEqual(run_desktop_entrypoint(['--withdraw', '--smoke-verify', str(saved)]), 2)
+            self.assertEqual(saved.read_bytes(), b'previous evidence')
+
     def test_v2_04_10_build_script_check_and_headless_double_not_real_evidence(self) -> None:
         cfg = check_build_script_config(PROJECT)
         self.assertTrue(cfg["ok"])
@@ -127,6 +135,19 @@ class V20410DesktopBundleTests(unittest.TestCase):
             self.assertTrue(rep["initial_copy_disabled"])
             self.assertTrue(rep["demo_loaded_offline"])
             self.assertTrue(rep["preview_populated"])
+            self.assertTrue(rep["brief_roundtrip_verified"])
+            self.assertTrue(rep["brief_tamper_rejected"])
+            self.assertTrue(rep["reply_verified"])
+            self.assertTrue(rep["wrong_reply_located"])
+            self.assertTrue(rep["wrong_cell_located"])
+            self.assertTrue(rep["reply_edit_recovered"])
+            self.assertTrue(rep["reply_format_recovered"])
+            self.assertTrue(rep["duplicate_with_gap_rejected"])
+            self.assertTrue(rep["encoded_imports_verified"])
+            self.assertTrue(rep["evidence_recovery_verified"])
+            self.assertTrue(rep["placeholder_recovery_verified"])
+            self.assertTrue(rep["old_file_recheck_verified"])
+            self.assertTrue(rep["dotted_import_verified"])
             self.assertTrue(rep["revision_invalidation_verified"])
             self.assertTrue(rep["clear_verified"])
             self.assertEqual(rep["clipboard_reads"], 0)

@@ -15,6 +15,8 @@ from tools.manifest import allowed_public_path, link_rejection_reason, scan_publ
 
 PROJECT = Path(__file__).resolve().parents[1]
 ALLOWED = (
+    ".github/workflows/ci.yml", "tests/provenance_test_support.py", "examples/downstream_ci/ci_gate.py",
+    "docs/v2/quickstart.en.md", "examples/maintainer_integration/prepare_bug_report.py",
     "LICENSE", "README.md", "pyproject.toml", "src/traceveil/core.py",
     "src/traceveil/v2/service.py", "tools/manifest.py", "tools/bench_quality.py",
     "src/traceveil/v2/data/report_examples/pass.json", "src/traceveil/v2/data/case504/gateway.jsonl",
@@ -24,6 +26,8 @@ ALLOWED = (
     "docs/v2/tasks-05-09.zh-CN.md", "docs/v2/dual.zh-CN.md", "docs/v2/start.zh-CN.md",
 )
 EXCLUDED = (
+    ".github/workflows/other.yml", ".github/workflows/sub/ci.yml", ".github/ci.yml", ".github/private/key.yml",
+    "examples/maintainer_integration/other.py", "examples/downstream_ci/private.yml", "tests/other_support.py",
     ".concord/session.md", ".codex/session.md", ".agents/config.json",
     "collaboration/session.md", "artifacts/output.json", "research/private.md",
     "dist/wheel.whl", "build/generated.py", "unknown.txt", ".secret",
@@ -93,6 +97,8 @@ class PublicManifestTests(unittest.TestCase):
         excluded = {item["path"] for item in result["excluded"]}
         self.assertIn(".concord/", excluded)
         self.assertNotIn(".concord/session.md", excluded)
+        self.assertNotIn(".github/private", seen)
+        self.assertNotIn(".github/workflows/sub", seen)
 
     def test_injected_outside_link_is_rejected_and_not_traversed(self):
         linked = self.root / "src/traceveil/escape"

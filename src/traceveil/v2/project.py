@@ -45,7 +45,9 @@ from .contracts import (
     request_record_kind,
     validate_source_batch,
 )
-from .detect_entities import detect_entities_in_record, detect_entities_in_text, split_path_components
+from .detect_entities import (
+    detect_entities_in_record, detect_entities_in_text, is_request_identifier, path_identities, split_path_components,
+)
 from .detect_secrets import (
     ALL_HIGH_RISK_KEYS,
     detect_high_risk_in_record,
@@ -59,9 +61,6 @@ _CONTROL_STRIP_RE = re.compile(
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
     r"|\x1b[@-Z\\-_]"
     r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
-)
-_USER_SEG_RE = re.compile(
-    r"(?:/(?:home|Users)/|[A-Za-z]:(?:\\\\|\\)Users(?:\\\\|\\))([^/\\\s\"'<>|]+)"
 )
 _AUTH_COMPONENT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(?:Bearer|Basic|Token|Digest)\s+([A-Za-z0-9._~+/=-]{4,})"
@@ -191,22 +190,24 @@ def apply_back_to_front(
     return "".join(reversed(pieces))
 
 
-def _authorized_modules(parsed: ParsedTracebackResult, query: LocalDiagnosticQuery) -> dict[int, str]:
+def _authorized_modules(
+    parsed: ParsedTracebackResult, query: LocalDiagnosticQuery,
+) -> tuple[dict[int, str], IssueRef | None]:
     """A missing or unauthorized name invalidates the entire chain for this source."""
     if any(issue.code == "dangling_exception_connector" for issue in parsed.issues):
-        return {}
+        return {}, IssueRef("query_evidence_missing", "utility", "review", parsed.source_id)
     modules: dict[int, str] = {}
     for exc in parsed.exceptions:
         if exc.exception_type not in {"ModuleNotFoundError", "builtins.ModuleNotFoundError"}:
             continue
         match = re.fullmatch(r'''No module named (?:'([^']*)'|"([^"]*)")''', exc.raw_message or "")
-        if match is None:
-            return {}
-        name = match.group(1) or match.group(2)
+        name = (match.group(1) or match.group(2)) if match else None
         if not name or name not in query.allowed_modules or not all(part.isidentifier() for part in name.split(".")):
-            return {}
+            return {}, IssueRef(
+                "query_evidence_missing", "utility", "review", parsed.source_id, exc.record, exc.line_number_in_source,
+            )
         modules[exc.record] = name
-    return modules
+    return modules, None
 
 
 @dataclass(slots=True, repr=False)
@@ -278,8 +279,8 @@ class _Projection:
         if self.question:
             if remove_prefix and prefix_end:
                 self.remember(path[:prefix_end], FindingCategory.PATH_PREFIX)
-            for match in _USER_SEG_RE.finditer(path):
-                self.remember(match.group(1), FindingCategory.USER_IDENTITY)
+            for name, category in path_identities(path):
+                self.remember(name, category)
 
     def check_request_policy(
         self,
@@ -341,15 +342,13 @@ class _Projection:
             self.check_request_policy(rec, request_fields, scope, per_record)
             fields = dict(rec.public_fields)
             request = rec.resolved_fields.get("request")
-            if request is None:
-                for key in config.request_fields:
-                    if key in rec.raw_fields:
-                        request = rec.raw_fields[key]
-                        break
-            if type(request) in (str, int) and request != "":
+            if is_request_identifier(request):
                 fields["request"] = self.aliases.alias(FindingCategory.REQUEST_ID, scope, request)
                 if self.question and type(request) is str:
                     self.remember(request, FindingCategory.REQUEST_ID, scope)
+            elif type(request) is str and request:
+                self.issues.append(IssueRef("query_placeholder_request_id", "utility", "review",
+                                            loc.source, loc.record, loc.line))
 
             for key, value in rec.raw_fields.items():
                 if key in ignored:
@@ -390,10 +389,10 @@ class _Projection:
         self.issues.extend(parsed.issues)
         modules: dict[int, str] = {}
         if query is not None and query.kind is QueryKind.MISSING_MODULE:
-            modules = _authorized_modules(parsed, query)
+            modules, issue = _authorized_modules(parsed, query)
             if not modules:
                 self.issues.append(
-                    IssueRef(
+                    issue or IssueRef(
                         code="query_evidence_missing", section="utility", severity="review", source=source.source_id
                     )
                 )
@@ -430,6 +429,9 @@ class _Projection:
                 category = segment.category or FindingCategory.CREDENTIAL
                 if category in HIGH_RISK_CATEGORIES or category is FindingCategory.PATH_PREFIX:
                     self.remember(segment.raw_text, category)
+                    if category is FindingCategory.PATH_PREFIX:
+                        for name, identity in path_identities(segment.raw_text):
+                            self.remember(name, identity)
                 else:
                     self.remember(segment.raw_text, category, scope)
         for rec in parsed.records:
@@ -454,7 +456,8 @@ class _Projection:
         header = None
         if any(item.disposition == "error" for item in self.dispositions):
             status = SectionStatus.ERROR
-        elif not self.records or any(issue.code == "query_evidence_missing" for issue in issues):
+        elif not self.records or any(issue.code in {"query_evidence_missing", "query_placeholder_request_id"}
+                                     for issue in issues):
             status = SectionStatus.REVIEW
             if not self.records:
                 issues.append(IssueRef(code="empty_projection", section="coverage", severity="review"))

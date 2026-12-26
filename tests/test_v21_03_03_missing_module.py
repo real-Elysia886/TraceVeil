@@ -38,6 +38,17 @@ def query(*names):
 
 
 class V210303MissingModuleTests(unittest.TestCase):
+    def test_unapproved_exception_has_its_own_physical_line_and_logical_record(self):
+        source = make_source(("requests", "second_private"))
+        original = prepare_candidate([source])
+        for selected, record, line in ((query("requests"), 4, 9), (query("second_private"), 2, 4)):
+            for outcome in (prepare_candidate([source], query=selected),
+                            audit_candidate([source], original.snapshot.payload_bytes, query=selected)):
+                reviews = [i for i in outcome.report.issues if i.code == "query_evidence_missing"]
+                self.assertEqual([(i.source, i.record, i.line) for i in reviews], [(1, record, line)])
+                self.assertNotEqual(outcome.exit_code, 0)
+                self.assertNotIn("second_private", outcome.report.to_public_json())
+
     def test_builtin_module_not_found_default_authorized_and_private_leak(self):
         source = make_source(("requests",), message_overrides={"requests": "builtins.ModuleNotFoundError: No module named 'requests'"})
         default = prepare_candidate([source])

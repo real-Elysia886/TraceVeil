@@ -69,6 +69,16 @@ jobs:
           TRACEVEIL_MATRIX_PYTHON: ${{ matrix.python-version }}
         run: python scripts/ci_local.py --full --summary-out ci-summary.json
 
+      - name: Syntax-check research and compatibility scripts
+        run: >-
+          python -m py_compile research/rust_jsonl_probe/benchmark.py
+          research/disclosure_pipeline_benchmark.py
+          research/min_disclosure_experiment.py
+          research/matcher_pipeline_benchmark.py
+          research/matcher_distribution_benchmark.py
+          research/parser_cli_benchmark.py
+          tools/min_disclosure_experiment.py
+
       - name: Upload synthetic CI summary
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -77,3 +87,34 @@ jobs:
           path: ci-summary.json
           if-no-files-found: warn
           retention-days: 14
+
+  rust-probe:
+    name: Ubuntu / Rust probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install stable Rust and rustfmt
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+
+      - name: Check and test Rust probe
+        run: |
+          rustup run stable cargo fmt --manifest-path research/rust_jsonl_probe/Cargo.toml -- --check
+          rustup run stable cargo test --release --locked --manifest-path research/rust_jsonl_probe/Cargo.toml
+
+      - name: Build, load and call native probe
+        env:
+          PYO3_PYTHON: python
+          PYO3_BUILD_EXTENSION_MODULE: "1"
+        run: |
+          rustup run stable cargo build --release --locked --manifest-path research/rust_jsonl_probe/Cargo.toml
+          python research/rust_jsonl_probe/load_probe.py

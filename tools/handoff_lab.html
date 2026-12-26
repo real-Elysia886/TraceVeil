@@ -1,0 +1,708 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src '__SCRIPT_HASH__'; style-src '__STYLE_HASH__'; base-uri 'none'; connect-src 'none'; form-action 'none'; object-src 'none'">
+<title>TraceVeil · 脱敏后的排障实验</title>
+<style>
+:root {
+  --paper:#f6f6f1; --ink:#112e2d; --muted:#506765; --teal:#006b58; --line:#d3ded7;
+  --mint:#74ebbc; --tint:#e1f6ec; --red:#ae382a; --coral:#ff947c; --dark:#102f30;
+  --mono:"Cascadia Mono",Consolas,"SFMono-Regular","Liberation Mono",monospace;
+  --ui:"Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;
+}
+* {box-sizing:border-box}
+body {margin:0; background:var(--paper); color:var(--ink); font:16px/1.65 var(--ui)}
+main,header,footer {width:min(1152px,91%);margin:auto}
+[hidden] {display:none!important}
+a {color:inherit; text-underline-offset:.25em}
+a:hover {text-decoration:underline}
+button,select {font:inherit; color:inherit; cursor:pointer}
+button {border:0; padding:0; background:none}
+button:disabled {cursor:default; opacity:.6}
+:focus-visible {outline:3px solid #278aff; outline-offset:4px}
+.mono,code,pre,.kicker,th {font-family:var(--mono),var(--ui); font-variant-numeric:tabular-nums}
+h1,h2,h3,p,pre {margin:0}
+h1,h2 {text-wrap:balance}
+h1 {font-size:clamp(29px,3.15vw,46px); letter-spacing:-.036em; line-height:1.31}
+h2 {font-size:clamp(24px,2.35vw,33px); letter-spacing:-.025em; line-height:1.4}
+h3 {font-size:18px}
+.muted {color:var(--muted)}
+.tiny {font-size:13px; line-height:1.72}
+header,nav,.brand,.offline,.intro,.group,.methodbar,.tags,.labels,.record-top,.legend,.checks,.actions,.bar,.fine,.section-heading,footer {
+  display:flex;align-items:center
+}
+header {min-height:76px;border-bottom:1px solid var(--line); justify-content:space-between;gap:24px}
+.brand {font-weight:750; gap:10px;font-size:23px;letter-spacing:-.8px;text-decoration:none}
+.brand svg {color:var(--teal)}
+nav {gap:30px; margin-right:auto; padding-left:25px; font-size:14px; font-weight:600}
+nav a {text-decoration:none;color:var(--muted)}
+nav a:hover {color:var(--teal)}
+.offline {gap:8px; color:var(--teal);font-size:13px}
+.offline:before {content:"";height:7px;width:7px;background:var(--teal);border-radius:50%;box-shadow:0 0 0 4px #dceee6}
+.intro {justify-content:space-between;gap:30px;margin:42px 0 26px;align-items:end}
+.intro p,.section-heading p {margin-top:9px;font-size:15px;color:var(--muted)}
+.group {background:#e6ebe5; border-radius:10px; padding:4px;gap:3px;width:max-content}
+.group button {border-radius:7px; font-weight:600; font-size:14px; padding:8px 15px; line-height:1.5;white-space:nowrap}
+.group button[aria-pressed="true"] {background:white;color:var(--teal);box-shadow:0 1px 4px #183f3120}
+.group button:hover {color:var(--teal)}
+.status-picker button {font-family:var(--mono);font-size:15px}
+.status-picker button[aria-pressed="true"] {background:var(--teal);color:white}
+.status-picker button[aria-pressed="false"]:hover {background:#ffffff90}
+.workbench {display:grid;grid-template-columns:minmax(0,2.06fr) minmax(298px,1fr);border-radius:20px;background:white;
+  box-shadow:0 14px 28px -19px #223b3255,0 0 0 1px #16302b0e;overflow:hidden}
+.diagram {padding:22px 30px 24px;background:radial-gradient(circle at center,#1c4240,transparent 65%),var(--dark);
+  color:#f4fffa;min-width:0}
+.methodbar {gap:6px;border-bottom:1px solid #ffffff2b;margin-bottom:23px}
+.methodbar button {flex:1; position:relative; font-size:15px; font-weight:600; padding:5px 0 17px; color:#b2c9c5; line-height:1.5}
+.methodbar button:hover {color:white}
+.methodbar button[aria-pressed="true"] {color:var(--mint)}
+.methodbar button[aria-pressed="true"]:after {position:absolute;content:"";width:78%;height:3px;background:var(--mint);bottom:-1px;left:11%}
+.labels {justify-content:space-between;color:#c2d7d3;margin-bottom:10px; font-size:14px}
+.labels .mono {font-size:12px;color:#97bcb4;letter-spacing:.03em; margin-left:6px}
+.graph {display:grid;grid-template-columns:32% 1fr 37%;position:relative;isolation:isolate;
+  background:radial-gradient(#9bcac431 .85px,transparent .95px) 50% 50%/13px 13px}
+.column {display:grid;gap:34px;grid-template-rows:90px 90px;min-width:0}
+.record {background:#1e3c3d; border:1px solid #52706e; border-radius:12px; padding:12px 17px;
+  text-align:left;color:#ccdad7;display:flex;flex-direction:column;justify-content:center;min-width:0;line-height:1.4}
+button.record:hover {border-color:#d2efe5}
+.record-top {justify-content:space-between;font-size:13px; gap:6px;margin-bottom:8px}
+.record strong {font-family:var(--mono);font-size:clamp(18px,1.55vw,23px);letter-spacing:-.025em;white-space:nowrap}
+.record .alias {padding:2px 7px; border-radius:5px; background:#ffffff17; font:bold 14px var(--mono)}
+.record .line {margin-left:7px; font:14px var(--mono),var(--ui);white-space:nowrap}
+.right .record strong {font-size:clamp(15px,1.25vw,19px)}
+.record[aria-pressed="true"],.record.truth {border:1.5px solid var(--mint);color:#acffda;background:#144d43}
+.record.wrong {border:1.5px solid var(--coral);color:#ffb4a5;background:#4c3430}
+#lines {width:100%;height:214px;overflow:visible;display:block;z-index:-1}
+#lines path {stroke-width:3;fill:none;vector-effect:non-scaling-stroke}
+#lines .wanted {stroke:var(--mint);stroke-dasharray:6 6;stroke-width:2}
+#lines .actual {stroke:var(--mint)}
+#lines .unexpected {stroke:var(--coral)}
+.legend {gap:19px;font-size:13px;line-height:1.5;flex-wrap:wrap;color:#d2e5e0;margin:21px 0 9px}
+.legend span {display:flex;align-items:center;gap:8px}
+.legend span:before {content:"";display:inline-block;width:24px;border-top:2px dashed var(--mint)}
+.legend .solid:before {border-top:3px solid var(--mint)}
+.legend .red:before {border-top:3px solid var(--coral)}
+#mechanism {font-size:14px;color:#bfd4cf;line-height:1.62;min-height:46px}
+.result {display:flex;flex-direction:column;justify-content:space-between;padding:28px 29px;gap:16px}
+.kicker {font-size:12px;font-weight:700;letter-spacing:.08em;color:var(--teal)}
+.tags,.bar,.checks,footer,.section-heading,.fine {justify-content:space-between;gap:12px}
+.badge {background:var(--tint); color:var(--teal);border-radius:6px; font:600 13px/1.55 var(--ui);padding:5px 10px;white-space:nowrap}
+.badge.bad {background:#ffebe4;color:var(--red)}
+.badge.review {background:#fff2cb;color:#7f520c}
+.reply-choices {max-width:100%;flex-wrap:wrap}
+.reply-choices button {flex:auto}
+#reply-result {min-height:99px;white-space:pre-line}
+#reply-source {margin-top:14px;padding:11px 14px;border-left:3px solid var(--teal);background:var(--tint);font-size:14px;overflow-wrap:anywhere}
+#reply-status {white-space:normal}
+#reply-note {margin-top:12px}
+#reply .paper pre {line-height:1.9}
+#reply.locked .paper pre,#reply.locked #reply-source {display:none}
+#reply-blocked {padding:18px 0}
+#verdict {font-size:clamp(21px,1.85vw,27px);line-height:1.45;letter-spacing:-.02em}
+#details {margin-top:6px;font-size:14px;line-height:1.65;color:var(--muted)}
+.comparison {border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:6px 0}
+.comparison .checks {padding:6px 0;align-items:baseline}
+.comparison .checks > span {font-size:14px;color:var(--muted);flex-shrink:0}
+.comparison b {text-align:right;font:600 15px/1.6 var(--mono),var(--ui)}
+.bad-text {color:var(--red)}
+.actions {gap:16px; flex-wrap:wrap}
+.primary,.secondary {display:inline-flex;align-items:center;justify-content:center;gap:10px;padding:11px 18px;line-height:1.55;
+  font-size:15px;font-weight:600;border-radius:9px;text-decoration:none;text-align:center}
+.primary {background:var(--teal);color:white}
+.primary:hover:enabled,a.primary:hover {background:#00574b;text-decoration:none}
+.secondary {background:#e9eeea;color:var(--ink)}
+.secondary:hover {background:#dce7e1}
+.result .primary {width:100%}
+.primary svg {flex:0 0 auto}
+.fine {padding:16px 3px;color:var(--muted);font-size:13px;align-items:baseline}
+details {font-size:14px; color:var(--muted)}
+summary {cursor:pointer; color:var(--teal);font-weight:600}
+details p,details .actions {margin-top:12px}
+code {font-size:.94em;overflow-wrap:anywhere}
+.section {margin:63px 0 23px;scroll-margin-top:26px}
+.section-heading {margin-bottom:23px;align-items:end}
+.pane {background:white;border:1px solid var(--line);border-radius:17px}
+.share {display:grid;grid-template-columns:minmax(0,1.58fr) minmax(285px,1fr);overflow:hidden}
+.paper {padding:23px 26px;min-width:0}
+.bar {font-size:14px;font-weight:600}
+.paper pre {white-space:pre-wrap;overflow-wrap:anywhere; font-size:14px;line-height:1.75; margin-top:16px;
+  padding:21px;background:#f6f8f6;border-radius:9px;color:#183e38}
+.paper pre em {color:var(--red);font-weight:bold;background:#ffe0d8;text-decoration:underline;font-style:normal}
+.share-check {background:#ecf3ed;padding:28px;display:flex;flex-direction:column;justify-content:space-between;gap:20px}
+.share-check p {margin-top:12px;font-size:14px;line-height:1.75}
+.share-check .secondary {background:#fff;border:1px solid var(--line)}
+.share-check .secondary:hover {border-color:var(--teal)}
+.share-check .actions {gap:9px}
+.commands {margin:15px 0}
+.commands code {display:block;white-space:pre-wrap;padding:14px 17px;background:#e7ede8;border-radius:10px;margin:12px 0}
+.evidence {padding:24px 26px}
+.caption {font-size:15px;color:var(--muted);margin-bottom:15px}
+.scroll {max-width:100%;overflow:auto}
+table {border-collapse:collapse;width:100%;white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+td,th {padding:13px 16px 13px 12px;border-bottom:1px solid #e1e9e4;font-size:14px}
+th {font-size:13px;color:var(--muted);font-weight:600;background:#f1f4ef}
+td:first-child,th:first-child {text-align:left}
+td:first-child {font-weight:600}
+tbody tr:last-child td {border-bottom:none}
+tr.native {color:#005d50;background:#eaf8f1}
+tr:hover td {background:#1d715a0a}
+.bench-notes {padding-top:18px; margin-top:6px; border-top:1px solid var(--line); color:var(--muted)}
+.experiment-tools {display:flex;align-items:center;gap:13px}
+select {max-width:100%;font-size:14px;border-radius:8px;padding:8px; border:1px solid var(--line);background:white}
+.side-note {margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}
+footer {padding:20px 0; margin-top:56px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+noscript {display:block;padding:20px;background:#fff2dd}
+@media (max-width:1050px) {
+  main,header,footer {width:94%}
+  .diagram {padding:22px}
+  .result,.share-check {padding:23px}
+  .record {padding:10px 12px}
+  .right .record strong {font-size:15px}
+  .record .line {margin-left:4px}
+  .legend {gap:12px}
+  .graph {grid-template-columns:31% 1fr 39%}
+  .section-heading {align-items:start;flex-direction:column;gap:14px}
+}
+@media (max-width:850px) {
+  main,header,footer {width:min(93%,726px)}
+  nav {padding-left:0;gap:17px;font-size:13px}
+  header {gap:18px}
+  .workbench,.share {grid-template-columns:1fr}
+  .result {display:grid;grid-template-columns:1fr 1fr;row-gap:16px;column-gap:25px;align-items:center}
+  .result .tags,.result .primary {grid-column:1 / -1}
+  .diagram {padding:22px 26px}
+  .record {padding:11px 15px}
+  #mechanism {min-height:0}
+  .intro {align-items:start;flex-direction:column;gap:15px;margin:28px 0 18px}
+  .share-check {display:block}
+  .share-check .actions {margin-top:18px}
+  .evidence {padding:19px}
+  table {border-spacing:0}
+  td,th {padding:11px 9px}
+  .fine {flex-wrap:wrap;gap:5px}
+  .section {margin-top:44px}
+  .section-heading {margin-bottom:17px}
+}
+@media (max-width:610px) {
+  main,header,footer {width:92%}
+  header {min-height:62px;gap:10px}
+  .brand {font-size:21px;gap:6px}
+  .offline {font-size:12px}
+  nav {display:none}
+  h1 {font-size:clamp(24px,6.7vw,31px);letter-spacing:-.045em}
+  .intro {margin:25px 0 15px;gap:13px}
+  .intro p,.section-heading p {font-size:14px;margin-top:7px}
+  .group button {padding:9px 12px}
+  .status-picker {width:100%}
+  .status-picker button {flex:1}
+  .workbench {border-radius:15px}
+  .diagram {padding:15px 14px 17px}
+  .methodbar {gap:2px;margin-bottom:15px}
+  .methodbar button {padding:7px 0 13px;font-size:14px}
+  .labels {font-size:13px}
+  .labels .mono {display:none}
+  .graph {grid-template-columns:33% 1fr 43%}
+  .record {padding:8px;border-radius:9px}
+  .record-top {font-size:12px;gap:2px;margin-bottom:7px}
+  .record .alias {font-size:12px;padding:2px 4px}
+  .record strong {font-size:clamp(14px,4.2vw,18px)}
+  .right .record strong {font-size:clamp(12px,3.45vw,15px)}
+  .record .line {display:block;margin:4px 0 0;font-size:13px}
+  .column {gap:24px;grid-template-rows:82px 82px}
+  #lines {height:188px}
+  .legend {margin:15px 0 8px;font-size:12px;gap:12px}
+  .legend span {gap:5px}
+  .legend span:before {width:17px}
+  #mechanism {font-size:13px}
+  .result {display:flex;align-items:stretch;padding:18px 17px;gap:12px}
+  .comparison .checks {padding:4px 0}
+  .fine {padding:12px 1px}
+  .section {margin-top:35px}
+  .section-heading h2 {font-size:23px}
+  .paper,.share-check,.evidence {padding:16px}
+  .paper pre {font-size:13px;line-height:1.63;padding:14px 12px}
+  .share-check .actions > button {flex:auto}
+  .experiment-tools {align-items:start;flex-direction:column}
+  .caption {font-size:14px}
+  table {display:block;white-space:normal}
+  tbody {display:grid;gap:11px}
+  thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  tr {display:grid;grid-template-columns:1fr 1fr;column-gap:15px;padding:10px 13px;border:1px solid var(--line);border-radius:10px}
+  td {padding:4px 0;text-align:left;font-size:14px;min-width:0;overflow-wrap:anywhere;border:none}
+  td:first-child {grid-column:1 / -1;border-bottom:1px solid var(--line);margin-bottom:5px}
+  td:not(:first-child):before {content:attr(data-field);display:block;color:var(--muted);font-size:12px}
+  .side-note,footer {align-items:start;flex-direction:column;gap:9px}
+  footer {margin-top:36px}
+}
+@media (max-width:355px) {
+  .diagram {padding:12px 10px}
+  .methodbar button {font-size:13px}
+  .record {padding:6px 5px}
+  .brand {font-size:18px}
+  .group button {font-size:13px}
+  .right .record strong {font-size:11px}
+}
+@media print {
+  body {background:white}
+  .diagram,.record,.badge,.group button {-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .workbench,.share,.evidence {break-inside:avoid}
+  nav,.actions,.primary,.secondary,.commands {display:none}
+  .section {margin:35px 0 0}
+}
+</style>
+</head>
+<body id="top">
+<header>
+  <a href="#top" class="brand">
+    <svg width="33" height="33" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+      <path d="M6 8H11C18 8 18 28 25 28H30M6 28H11C18 28 18 8 25 8H30" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>
+      <g fill="currentColor"><circle cx="6" cy="8" r="4"/><circle cx="6" cy="28" r="4"/><circle cx="30" cy="8" r="4"/><circle cx="30" cy="28" r="4"/></g>
+    </svg>TraceVeil
+  </a>
+  <nav aria-label="页内导航"><a href="#lab">关联核验</a><a href="#share">排障摘要</a><a href="#reply">回复核对</a><a href="#bench">实验数据</a></nav>
+  <span class="offline">离线演示 · 合成数据</span>
+</header>
+<noscript>请在允许本地 JavaScript 的浏览器中打开此文件。演示只使用内置合成案例。</noscript>
+<main>
+  <section id="lab" aria-labelledby="title">
+    <div class="intro">
+      <div>
+        <h1 id="title">脱敏后，还能找对记录吗？</h1>
+        <p>两次请求，两条应用记录。切换处理方式，看看同一个问题会得到什么答案。</p>
+      </div>
+      <div role="group" aria-label="要查的状态码" class="group status-picker">
+        <button data-status="504" aria-pressed="true">HTTP 504</button>
+        <button data-status="200" aria-pressed="false">HTTP 200</button>
+      </div>
+    </div>
+    <div class="workbench">
+      <div class="diagram">
+        <div role="group" aria-label="脱敏方式" class="methodbar">
+          <button data-mode="swapped_app_alias" aria-pressed="true">交换别名</button>
+          <button data-mode="uniform_mask" aria-pressed="false">统一遮盖</button>
+          <button data-mode="per_file_alias" aria-pressed="false">分开编号</button>
+          <button data-mode="consistent_alias" aria-pressed="false">共享别名</button>
+        </div>
+        <div class="labels">
+          <span>网关请求 <span class="mono">gateway.jsonl</span></span>
+          <span>应用记录 <span class="mono">app.jsonl</span></span>
+        </div>
+        <div class="graph">
+          <div class="column left" aria-label="选择请求" role="group">
+            <button class="record" data-status="504" aria-pressed="true">
+              <span class="record-top mono">S1#1<span class="alias"></span></span><strong>HTTP 504</strong>
+            </button>
+            <button class="record" data-status="200" aria-pressed="false">
+              <span class="record-top mono">S1#2<span class="alias"></span></span><strong>HTTP 200</strong>
+            </button>
+          </div>
+          <svg id="lines" viewBox="0 0 200 214" preserveAspectRatio="none" aria-hidden="true"></svg>
+          <div class="column right">
+            <div class="record"><div class="record-top mono">S2#1<span class="alias"></span></div>
+              <div><strong></strong><span class="line"></span></div></div>
+            <div class="record"><div class="record-top mono">S2#2<span class="alias"></span></div>
+              <div><strong></strong><span class="line"></span></div></div>
+          </div>
+        </div>
+        <div class="legend">
+          <span id="expected-legend">原文关联</span>
+          <span id="match-legend" class="solid">保留关联</span>
+          <span id="wrong-legend" class="red">新增错联</span>
+        </div>
+        <p id="mechanism"></p>
+      </div>
+      <div class="result">
+        <div class="tags"><span class="kicker">核验结果</span><span id="decision" class="badge"></span></div>
+        <div role="status" aria-live="polite" aria-atomic="true">
+          <h2 id="verdict"></h2>
+          <p id="details"></p>
+        </div>
+        <div class="comparison">
+          <div class="checks"><span>原文答案</span><b id="expected"></b></div>
+          <div class="checks"><span>脱敏答案</span><b id="actual"></b></div>
+        </div>
+        <button id="next" class="primary"><span></span><svg viewBox="0 0 22 22" width="19" height="19" aria-hidden="true"><path d="M3 11h15m-6-7 7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </div>
+    </div>
+    <div class="fine">
+      <span>图中只追踪所选请求。S2#1 表示第 2 个文件的第 1 行，应用代码行号另列。</span>
+      <a href="#replay" id="replay-link">如何复现错联 ↓</a>
+    </div>
+    <details class="commands" id="replay">
+      <summary>在本机重放合成反例</summary>
+      <p>先下载反例，再用已安装的 TraceVeil 运行下方命令。它会核对三条合成记录能否重现错联、修正后能否通过，以及反例结构是否与所选样例一致。</p>
+      <code id="replay-command"></code>
+      <div class="actions"><button class="secondary" id="download-replay">下载合成反例 JSON</button><span id="replay-label" class="tiny"></span></div>
+    </details>
+  </section>
+  <section class="section" id="share" aria-labelledby="share-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="share-title" tabindex="-1">给 AI 或维护者一份可核对的摘要</h2>
+        <p>从原文重新生成，隐藏请求标识、路径和凭据，仅保留问题、位置和诊断字段。</p>
+      </div>
+      <div class="group" role="group" aria-label="摘要语言">
+        <button data-lang="zh" aria-pressed="true">中文</button>
+        <button data-lang="en" aria-pressed="false">English</button>
+      </div>
+    </div>
+    <div class="share pane">
+      <div class="paper">
+        <div class="bar"><span class="mono" id="filename"></span><span class="tiny muted" id="bytes"></span></div>
+        <pre id="markdown"></pre>
+      </div>
+      <div class="share-check">
+        <div>
+          <div class="bar"><h3>原文复验</h3><span class="badge" id="brief-status"></span></div>
+          <p id="explanation" role="status" aria-live="polite"></p>
+          <p class="muted">记录位置和事件名仍可能透露系统结构。收件人缺少原文，无法独立验证来源或根因。</p>
+        </div>
+        <div class="actions">
+          <button id="download-brief" class="primary">下载 Markdown</button>
+          <button id="edit" class="secondary">改错行号</button>
+        </div>
+      </div>
+    </div>
+    <details class="commands">
+      <summary>用命令行复核下载的文件</summary>
+      <p>将终端切换到下载目录，运行下列命令。若浏览器给文件改了名，请使用实际文件名。</p>
+      <code id="command"></code>
+      <p>复验会读取安装包内的演示原文。请保留 UTF-8 编码和 LF 换行，避免编辑器自动转换。</p>
+    </details>
+  </section>
+  <section class="section" id="reply" aria-labelledby="reply-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="reply-title">有引用，结论就可靠吗？</h2>
+        <p>切换四份模拟回复。核对表格中的事实，保留对原因和建议的判断。</p>
+      </div>
+      <div class="group reply-choices" role="group" aria-label="模拟回复">
+        <button data-answer="wrong" aria-pressed="true">行号错误</button>
+        <button data-answer="pair" aria-pressed="false">引错记录</button>
+        <button data-answer="prose" aria-pressed="false">附带推断</button>
+        <button data-answer="valid" aria-pressed="false">事实吻合</button>
+      </div>
+    </div>
+    <div class="share pane">
+      <div class="paper">
+        <div class="bar"><span class="mono" id="reply-file"></span><span class="tiny muted">模拟回复</span></div>
+        <pre id="reply-body"></pre>
+        <p id="reply-source" class="mono"></p>
+        <p hidden id="reply-blocked">上方摘要已改动。请先恢复原值，确保回复有可核对的依据。</p>
+      </div>
+      <div class="share-check">
+        <div>
+          <div class="bar"><h3>核对回复</h3><span class="badge" id="reply-status"></span></div>
+          <p id="reply-result" role="status" aria-live="polite"></p>
+        </div>
+        <div class="actions">
+          <button class="primary" id="download-reply">下载模拟回复</button>
+          <button class="secondary" id="restore-brief" hidden>恢复摘要</button>
+        </div>
+      </div>
+    </div>
+    <p id="reply-note" class="tiny muted"></p>
+    <details class="commands" id="reply-instructions">
+      <summary>在本机复核模拟回复</summary>
+      <p>先下载上方同一状态码和语言的摘要，再下载当前模拟回复。在两份文件所在目录执行下列命令。若下载重名，请替换实际文件名。</p>
+      <code id="reply-command"></code>
+      <p>命令从安装包重读原文，先复验摘要，再逐条核对回复。实际使用时可在生成和复验两端加入 <code>--ask-table</code>，让对方按统一表头回复。</p>
+    </details>
+  </section>
+  <section class="section" id="bench" aria-labelledby="bench-title">
+    <div class="section-heading">
+      <div>
+        <h2 id="bench-title">8 组合成日志的对照实验</h2>
+        <p>逐例核对 SQLite 关联结果，保留每次重试与重复匹配。</p>
+      </div>
+      <div class="experiment-tools">
+        <div class="group" role="group" aria-label="对照指标">
+          <button data-metric="answers" aria-pressed="true">查询答案</button>
+          <button data-metric="audit" aria-pressed="false">改动后复验</button>
+        </div>
+        <select id="trial" aria-label="实验案例"><option value="all">全部案例</option></select>
+      </div>
+    </div>
+    <div class="evidence pane">
+      <p class="caption" id="caption" aria-live="polite"></p>
+      <div class="scroll">
+        <table aria-label="按处理方法比较实验结果" aria-describedby="caption">
+          <thead id="columns"></thead><tbody id="results"></tbody>
+        </table>
+      </div>
+      <div class="bench-notes">
+        <p class="tiny" id="limits"></p>
+        <div class="side-note">
+          <details>
+            <summary>数据范围与复现方法</summary>
+            <p>公开开发集，未使用真实用户日志或独立盲测数据。实验内的逐文件编号按首次出现顺序分配，因此不同文件可能使用同一个编号指向不同请求。上方“分开编号”演示使用互不相交的别名，展示另一种失败。</p>
+            <p>LogVeil 1.0.0 固定版本 <code id="revision"></code>。网关与应用合并输入，定制配置增加请求 ID 规则。对已有输出的改动均由实验程序构造，并由 TraceVeil 复验。</p>
+            <p>运行仓库中的 <code>python -m tools.handoff_bench</code> 可复跑本地方法。复跑两种 LogVeil 配置还要传入 <code>--logveil-source</code> 和固定版本的本地源码目录。详见 <code>docs/v2/handoff-bench.zh-CN.md</code>。</p>
+          </details>
+          <a href="#top" class="tiny">回到关联图 ↑</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<footer><span>TraceVeil · 本页仅展示预先计算的合成结果，不读取本机日志，不访问网络。</span><span class="mono">MIT · Offline lab</span></footer>
+<script>
+"use strict";
+const model = __LAB_MODEL__;
+const select = s => document.querySelector(s);
+const all = s => Array.from(document.querySelectorAll(s));
+const by = id => document.getElementById(id);
+const put = (id,value) => { by(id).textContent = value; };
+const element = (type,value) => {
+  const item = document.createElement(type);
+  item.textContent = value;
+  return item;
+};
+const pressed = (attr,current) => all("[data-" + attr + "]").forEach(el => {
+  el.setAttribute("aria-pressed", String(el.dataset[attr] === current));
+});
+function onChoice(attr,callback) {
+  all("[data-" + attr + "]").forEach(el => el.addEventListener("click",() => callback(el.dataset[attr])));
+}
+function badge(id,passed) {
+  by(id).classList.toggle("bad",!passed);
+  put(id,passed ? "通过 · 退出码 0" : "未通过 · 退出码 1");
+}
+function download(content,name,mime) {
+  const link = element("a","");
+  const url = URL.createObjectURL(new Blob([content], {type:mime + ";charset=utf-8"}));
+  link.download = name;
+  link.href = url;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url),2000);
+}
+let statusCode = "504", mode = "swapped_app_alias", language = "zh", changed = false, metric = "answers";
+const example = () => model.examples[statusCode];
+let answer = "wrong";
+function connection(i,j,kind) {
+  const left = i === 1 ? 45 : 169;
+  const right = j === 1 ? 45 : 169;
+  const path = document.createElementNS("http://www.w3.org/2000/svg","path");
+  path.setAttribute("d",["M",0,left,"C",90,left,110,right,200,right].join(" "));
+  path.setAttribute("class",kind);
+  by("lines").append(path);
+}
+function graph() {
+  const data = example();
+  const run = data.modes[mode];
+  const kept = run.matched.includes(data.app);
+  const good = run.code === 0;
+  pressed("status",statusCode);
+  pressed("mode",mode);
+  all(".left .alias").forEach((el,i) => { el.textContent = run.left[i]; });
+  all(".right .record").forEach((el,i) => {
+    el.querySelector(".alias").textContent = run.right[i];
+    el.querySelector("strong").textContent = data.events[i].name;
+    el.querySelector(".line").textContent = "第 " + data.events[i].line + " 行";
+    el.classList.toggle("truth",i+1 === data.app);
+    el.classList.toggle("wrong",i+1 !== data.app && run.matched.includes(i+1));
+  });
+  by("lines").replaceChildren();
+  if (!kept) connection(data.gateway,data.app,"wanted");
+  run.matched.forEach(j => connection(data.gateway,j,j === data.app ? "actual" : "unexpected"));
+  by("expected-legend").hidden = kept;
+  by("match-legend").hidden = !kept;
+  by("wrong-legend").hidden = !run.matched.some(j => j !== data.app);
+  const target = "S1#" + data.gateway;
+  const fact = "S2#" + data.app;
+  const extra = run.matched.find(j => j !== data.app);
+  const message = {
+    wrong_pair:["条数相同，记录错了",target + " 原本指向 " + fact + "，现在指向 S2#" + extra + "。只看命中数会漏掉这次错联。",
+      "应用端互换了 X 和 Y。相同别名仍能连上，却连到了另一次请求。"],
+    extra_answer:["多连了一条记录",target + " 保留了 " + fact + "，又多出 S2#" + extra + "。两次请求的诊断混到了一起。",
+      "把所有请求标识都改成 X，原本不同的请求就无法区分。"],
+    missing_answer:["原来的关联消失了",target + " 原本关联 " + fact + "，脱敏后没有匹配项。无法从这份结果还原排障答案。",
+      "网关和应用各用一套不相交的别名。同一个请求在两个文件中被改成了不同的值。"],
+    no_pair_difference:["保留了正确的关联",target + " 仍指向 " + fact + "。请求位置、应用位置、事件和代码行都与原文一致。",
+      "两个文件共用一套映射。相同请求保留相同别名，不同请求仍可区分。"]
+  }[run.reason];
+  put("verdict",message[0]);
+  put("details",message[1]);
+  put("mechanism",message[2]);
+  badge("decision",good);
+  const answer = n => "S2#" + n + " · 第 " + data.events[n-1].line + " 行";
+  put("expected",answer(data.app));
+  by("actual").replaceChildren();
+  if (!run.matched.length) put("actual","0 条匹配");
+  run.matched.forEach((j,index) => {
+    if (index) by("actual").append(element("br",""));
+    by("actual").append(document.createTextNode(answer(j)));
+  });
+  by("actual").classList.toggle("bad-text",!good);
+  select("#next span").textContent = good ? "查看分享摘要" : "共享别名，再核验";
+  put("replay-label","取自 HTTP " + statusCode + " 的交换别名示例。反例内部状态统一为 504。");
+  put("replay-command","python -m traceveil replay traceveil-replay.json --demo --status " + statusCode);
+}
+function filename() {
+  return "traceveil-" + statusCode + "-" + language + ".md";
+}
+function brief() {
+  const data = example();
+  const result = data.briefs[language][Number(changed)];
+  const ok = result.code === 0;
+  by("markdown").lang = language;
+  put("markdown",result.text);
+  if (!ok) {
+    const start = result.text.lastIndexOf(" | ") + 3;
+    const end = result.text.lastIndexOf(" |");
+    by("markdown").replaceChildren(document.createTextNode(result.text.slice(0,start)),
+      element("em",result.text.slice(start,end)), document.createTextNode(result.text.slice(end)));
+  }
+  pressed("lang",language);
+  badge("brief-status",ok);
+  put("filename",filename());
+  put("bytes",result.bytes + " B · UTF-8");
+  put("explanation", ok ? "原文中的 HTTP " + statusCode + " 对应 S2#" + data.app + "。摘要里的每一列都与原文重算的答案一致。"
+    : "引用的位置没有变，但代码行与原文不符。应为第 " + data.events[data.app-1].line + " 行。请恢复原值，再下载文件。");
+  put("edit",ok ? "改错行号" : "恢复原值");
+  by("download-brief").disabled = !ok;
+  put("command","python -m traceveil audit --brief --demo --status " + statusCode + " --lang " + language + " --candidate " + filename());
+  showReply();
+}
+function replyName() { return "reply-" + statusCode + "-" + answer + ".md"; }
+function showReply() {
+  const data = example(), record = data.events[data.app-1], result = data.replies[answer];
+  const source = "S1#" + data.gateway + " → S2#" + data.app;
+  pressed("answer",answer);
+  by("reply").classList.toggle("locked",changed);
+  by("reply-blocked").hidden = !changed;
+  by("restore-brief").hidden = !changed;
+  by("reply-instructions").hidden = changed;
+  by("download-reply").disabled = changed;
+  all("[data-answer]").forEach(el => { el.disabled = changed; });
+  put("reply-file",changed ? "摘要未通过" : replyName());
+  put("reply-body",changed ? "" : result.text);
+  put("reply-source","原文  ·  " + source + "  ·  " + record.name + "  ·  第 " + record.line + " 行");
+  put("reply-command",by("command").textContent + " --reply " + replyName());
+  const state = by("reply-status");
+  state.classList.toggle("review",!changed && result.code === 3);
+  state.classList.toggle("bad",changed || result.code === 1);
+  if (changed) {
+    put("reply-status","未核对");
+    put("reply-result","摘要未通过原文复验。请先检查发出的证据，避免用一份有误的摘要判断对方的回答。");
+    return;
+  }
+  const labels = {0:"吻合",1:"拦截",3:"需复核"};
+  put("reply-status",labels[result.code] + " · 退出码 " + result.code);
+  const text = {
+    reply_fact_mismatch:"回复第 " + result.line + " 行引用的位置正确，但代码行和原文不同。" + result.reference + " 对应第 " + record.line + " 行。",
+    reply_unknown_reference:"回复第 " + result.line + " 行的事件和代码行都正确，但应用位置属于另一个请求。原文的关联是 " + source + "。",
+    reply_unverified_text:"表格与原文一致。末句认定数据库是根因，但摘要没有数据库证据。这类附加推断须人工复核。",
+    reply_verified:"这组记录的状态码、事件、代码行、请求数与引用全部吻合。核对范围仅限表内事实，不能由此确定故障原因。"
+  }[result.reason];
+  put("reply-result",text);
+  if (result.line) {
+    const rows = result.text.split("\n"), mark = result.line-1;
+    const parts = rows[mark].split("|"), i = answer === "pair" ? 5 : 3;
+    const hit = parts[i];
+    by("reply-body").replaceChildren(document.createTextNode(rows.slice(0,mark).join("\n") + "\n" + parts.slice(0,i).join("|") + "|"),
+      element("em",hit),document.createTextNode("|" + parts.slice(i+1).join("|") + "\n"));
+  }
+}
+const statsReply = model.replySummary, conflicts = statsReply.conflict;
+put("reply-note","8 组合成案例中，" + conflicts.n + " 份错误表有 " + conflicts.count_matches + " 份引用总数正确，其中 " + conflicts.pairs_match +
+    " 份引用组合也正确。逐条核对拦截了 " + conflicts.fail + " 份。另有 " + statsReply.valid.pass + " 份正确表格通过，" +
+    statsReply.manual.review + " 份转人工复核。均为人工构造的回复，未调用模型。可用 python -m tools.reply_bench 复跑。");
+onChoice("answer",value => { answer = value; showReply(); });
+by("restore-brief").addEventListener("click",() => { changed = false; brief(); by("download-reply").focus(); });
+by("download-reply").addEventListener("click",() => {
+  if (!changed) download(example().replies[answer].text,replyName(),"text/markdown");
+});
+onChoice("status",value => {
+  if (statusCode !== value) changed = false;
+  statusCode = value; graph(); brief();
+});
+onChoice("mode",value => { mode = value; graph(); });
+onChoice("lang",value => { language = value; brief(); });
+by("next").addEventListener("click",() => {
+  if (mode === "consistent_alias") {
+    by("share-title").focus({preventScroll:true});
+    by("share").scrollIntoView();
+  } else {
+    mode = "consistent_alias";
+    graph();
+  }
+});
+by("replay-link").addEventListener("click",() => { by("replay").open = true; });
+by("download-replay").addEventListener("click",() => {
+  download(example().modes.swapped_app_alias.replay,"traceveil-replay.json","application/json");
+});
+by("edit").addEventListener("click",() => { changed = !changed; brief(); });
+by("download-brief").addEventListener("click",() => {
+  const result = example().briefs[language][Number(changed)];
+  if (!changed && result.code === 0) download(result.text,filename(),"text/markdown");
+});
+const methods = {
+  blanket:"统一掩码", per_file:"逐文件按顺序编号", shared:"共享别名与字段白名单",
+  logveil_default:"LogVeil 默认", logveil_configured:"LogVeil 定制",
+  disclose:"TraceVeil disclose", brief:"TraceVeil brief"
+};
+const trialNames = {
+  "single":"单次请求", "reordered":"应用记录乱序", "two-targets":"两个目标请求",
+  "identical-retries":"重复请求", "many-to-many":"多对多关联", "same-diagnostic":"相同诊断，不同位置",
+  "other-status":"HTTP 502", "sparse":"64 行稀疏输入"
+};
+const stats = model.evidence;
+stats.trials.forEach(test => {
+  const option = element("option",trialNames[test.name]);
+  option.value = test.name;
+  by("trial").append(option);
+});
+put("revision",stats.revision);
+function compare() {
+  const audit = metric === "audit";
+  const trial = audit ? undefined : stats.trials.find(t => t.name === by("trial").value);
+  const fields = audit ? ["处理方式","正常通过","修改数","明确拦截","待复核","运行错误","错误放行"] :
+    trial ? ["处理方式","答案一致","命中数","残留原值数","业务字段","字节"] :
+    ["处理方式","答案一致","同数错联","含标注原值","业务字段","总字节"];
+  pressed("metric",metric);
+  by("trial").hidden = audit;
+  const heading = element("tr","");
+  fields.forEach(item => heading.append(element("th",item)));
+  by("columns").replaceChildren(heading);
+  by("results").replaceChildren();
+  for (const [key,name] of Object.entries(methods)) {
+    const totals = stats.summary[key];
+    const checks = totals.audit;
+    if (audit && !checks) continue;
+    const row = element("tr","");
+    const r = trial && trial.metrics[key];
+    const values = audit ?
+      [name,checks.valid_pass + "/" + checks.valid_total,checks.tampered_total,checks.detected,checks.review,checks.error,checks.false_accept] :
+      trial ? [name,r.exact ? "是" : "否",r.answer_count,r.residual_values,r.data_fields,r.bytes] :
+      [name,totals.exact + "/" + totals.cases,totals.same_count_wrong_answer,totals.with_residual + "/" + totals.cases,
+        totals.data_fields,totals.total_bytes];
+    if (key === "disclose" || key === "brief") row.classList.add("native");
+    values.forEach((value,index) => {
+      const cell = element("td",value === null ? "不适用" : typeof value === "number" ? value.toLocaleString("zh-CN") : value);
+      cell.dataset.field = fields[index];
+      row.append(cell);
+    });
+    by("results").append(row);
+  }
+  const common = stats.trials.filter(test =>
+    ["shared","logveil_configured","disclose","brief"].every(method => test.metrics[method].exact)).length;
+  put("caption",audit ? "用 TraceVeil 复验四类输出。删除记录后无法对齐的文件列为待复核，不能算作明确拦截。" :
+    trial ? trialNames[trial.name] + " · HTTP " + trial.target + " · 原文有 " + trial.answers + " 个答案，按位置、事件、代码行和重复次数逐项核对。" :
+    "有 " + common + " 组案例在共享别名、定制 LogVeil 和两种 TraceVeil 输出下均保留了完整答案。可切换到单个案例查看差异。");
+  put("limits",audit ?
+    "在正确文件的副本上修改代码行、加入原始邮箱、删除记录或替换关联。可构造的等数错联数量因格式而异，各行分母不同。人工改动不能归因于生成工具。" :
+    "仅统计预先标注的请求标识、邮箱和 IP。业务字段不含协议头和位置，字节数包含完整文件。摘要不适用 JSON 字段计数。64 行稀疏输入对总计影响较大。");
+}
+onChoice("metric",value => { metric = value; compare(); });
+by("trial").addEventListener("change",compare);
+graph();
+brief();
+compare();
+</script>
+</body>
+</html>

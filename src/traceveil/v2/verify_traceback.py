@@ -19,6 +19,7 @@ import warnings
 from .adapter_traceback import ParsedTracebackResult, parse_python_traceback
 from .candidate_parser import ParsedCandidateRecord, ParsedExternalCandidate
 from .contracts import (
+    physical_lines,
     IssueRef,
     LocalDiagnosticQuery,
     QueryKind,
@@ -27,6 +28,7 @@ from .contracts import (
     SectionStatus,
     Source,
 )
+from .detect_entities import canonical_file_path
 
 _TRACEBACK_HEADER = "Traceback (most recent call last):"
 _CONNECTORS = {
@@ -55,6 +57,7 @@ class _FrameRun:
     path_key: str = field(repr=False)
     line: int | None
     function: str
+    source_line: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +96,7 @@ def scan_original_traceback(source: Source) -> _OriginalTracebackScan:
     in_traceback = dangling = incomplete = False
     invalid_number_line = None
 
-    for line_number, line in enumerate(source.raw_text.splitlines(), 1):
+    for line_number, line in enumerate(physical_lines(source.raw_text), 1):
         if not line.strip():
             continue
         if line == _TRACEBACK_HEADER:
@@ -120,7 +123,7 @@ def scan_original_traceback(source: Source) -> _OriginalTracebackScan:
         if frame:
             frame_index += 1
             frame_count += 1
-            path = frame["path"].replace("\\\\", "/").replace("\\", "/")
+            path = canonical_file_path(frame["path"])
             try:
                 frame_line = int(frame["line"]) if frame["line"] is not None else None
             except ValueError:
@@ -129,7 +132,7 @@ def scan_original_traceback(source: Source) -> _OriginalTracebackScan:
                 invalid_number_line = invalid_number_line or line_number
                 frame_line = None
             runs.append(_FrameRun(
-                chain_index, frame_index, 1, path, frame_line, (frame["func"] or "<unknown>").strip(),
+                chain_index, frame_index, 1, path, frame_line, (frame["func"] or "<unknown>").strip(), line_number,
             ))
             continue
 
@@ -323,7 +326,7 @@ def _decoded_candidate_text(
 ) -> set[str] | None:
     """Inspect nested JSON keys and values once, including formatted bundles."""
     values = set()
-    documents = [raw_text] if whole_document else raw_text.splitlines()
+    documents = [raw_text] if whole_document else physical_lines(raw_text)
     for line in documents:
         candidate_line = line.strip()
         if not candidate_line or candidate_line[0] not in "[{\"":
@@ -576,16 +579,20 @@ def _check_exception_payloads(
 ) -> _ModuleCounts:
     expected = {}
     if allowed_modules is not None:
-        invalid = scan.incomplete or scan.dangling_connector
+        invalid = None
         for exc in scan.exceptions:
             if exc.exception_type not in _MODULE_ERRORS:
                 continue
             name = exc.missing_module
             if name is None or name not in allowed_modules:
-                invalid = True
+                if invalid is None:
+                    invalid = exc
             else:
                 expected[exc.chain_index, exc.relation, exc.exception_type, name] = exc
-        if invalid or not expected:
+        if invalid is not None:
+            record = next((item.record for item in parsed.exceptions if item.chain_index == invalid.chain_index), None)
+            issues.append(IssueRef("query_evidence_missing", "utility", "review", parsed.source_id, record, invalid.line))
+        elif scan.incomplete or scan.dangling_connector or not expected:
             issues.append(IssueRef("query_evidence_missing", "utility", "review", parsed.source_id))
 
     for candidate in exceptions:

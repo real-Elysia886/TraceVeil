@@ -22,7 +22,11 @@ fn count_504_matches_impl(
 }
 
 #[pyfunction]
-fn count_504_matches(gateway_ids: Vec<String>, statuses: Vec<i32>, app_ids: Vec<String>) -> PyResult<usize> {
+fn count_504_matches(
+    gateway_ids: Vec<String>,
+    statuses: Vec<i32>,
+    app_ids: Vec<String>,
+) -> PyResult<usize> {
     count_504_matches_impl(&gateway_ids, &statuses, &app_ids)
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }

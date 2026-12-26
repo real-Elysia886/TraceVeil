@@ -1,30 +1,39 @@
-# TraceVeil V2 · 90 秒首次体验脚本（中文）
+# TraceVeil · 90 秒核对一份排障回复
 
-本脚本仅使用本地合成样例，不联网、不读取剪贴板、不修改现有文件。
+一条 504 只命中一条记录。对方也引用了这条记录，却说故障在第 88 行。下面用内置合成样例复现。只需 Python 3.11 或更新版本和 PowerShell，无需准备日志、联网或访问模型。
 
-## 路径区分（明确分开）
+## 选择运行方式
 
-- **源码路径（当前已于 Windows Python 3.13 实测）**：设置 `PYTHONPATH=<仓库>\src` 后通过 `py -3.13 -m traceveil ...` 运行。
-- **已验证安装路径（干净环境安装本地 wheel 后）**：脱离源码目录直接运行 `python -m traceveil ...`（以 `V2-04-07` 实测为准；Linux/macOS 尚未实测则保持“未核验”）。
+- **源码路径**　从仓库根目录打开 PowerShell，先执行 `$env:PYTHONPATH = Join-Path $PWD 'src'`。后续可以切换到空目录，保留当前终端。
+- **已验证安装路径**　启用已安装 TraceVeil 的虚拟环境，从任意空目录运行。Windows 试用包的安装方式见[随包说明](trial.zh-CN.md)。
+- **免安装桌面体验**　已有 Windows 包时可直接按[桌面演示](trial.zh-CN.md#用桌面程序复验)操作。没有 Python 也能核对回复。
 
-## 90 秒操作步骤（1 次成功 + 1 次阻断）
+## 前 45 秒，先看原文支持什么答案
 
-1. **离线 504 错配演示（0—30 秒）**：
-   ```powershell
-   python -m traceveil demo
-   ```
-   预期退出码 `0`，直观展示等量错配（`A2 第 88 行`）与一致别名（`A1 第 42 行`）差异。
+在新的空目录中运行。`sample.md` 是唯一需要创建的文件。已有同名文件时换新目录，原文件会保留。
 
-2. **生成并独立核验可分享文件（30—60 秒，成功示例 -> 退出码 0）**：
-   ```powershell
-   python -m traceveil prepare --source gateway.jsonl --source app.jsonl --kind request-jsonl --format markdown --out share.md
-   python -m traceveil audit --source gateway.jsonl --source app.jsonl --kind request-jsonl --candidate share.md --profile request
-   ```
-   预期均返回退出码 `0`，输出 `traceveil-v2-report-v1` 报告，且 `share.md` 不含凭据、本机路径与原始请求号。
+```powershell
+python -m traceveil demo
+python -m traceveil brief --demo --ask-table --lang zh --out sample.md
+python -m traceveil audit --brief --demo --ask-table --lang zh --candidate sample.md
+```
 
-3. **仅改最终候选字节触发独立拦截（60—90 秒，阻断示例 -> 退出码 1）**：
-   将 `share.md` 中 `"line":42` 改为 `"line":88` 另存为 `share_mutated.md` 后独立核验：
-   ```powershell
-   python -m traceveil audit --source gateway.jsonl --source app.jsonl --kind request-jsonl --candidate share_mutated.md --profile request
-   ```
-   预期返回退出码 `1`（`utility.status = "fail"`，报 `diagnostic_field_mismatch` 与 `query_504_mismatch`），确认阻断生效且不泄露原值。
+三个命令都应返回 0。打开 `sample.md`，确认 504 对应 `S1#1` 与 `S2#1`，事件为 `TimeoutError`，代码行为 42。摘要中的位置指向原始日志，行号 42 指向代码。仅分享手动核准的摘要，终端报告留在本机。
+
+## 后 45 秒，先核对错行，再核对更正
+
+复制整段到同一个 PowerShell 窗口。下方两次命令分别读取一份模拟回复。`--reply -` 表示从管道读取。
+
+```powershell
+$reply = @'
+| HTTP | Event | Line | Requests | Evidence |
+| --- | --- | --- | --- | --- |
+| 504 | TimeoutError | 88 | 1 | S1#1->S2#1 |
+'@
+$reply | python -m traceveil audit --brief --demo --ask-table --lang zh --candidate sample.md --reply -
+$reply.Replace('| 88 |', '| 42 |') | python -m traceveil audit --brief --demo --ask-table --lang zh --candidate sample.md --reply -
+```
+
+第一次返回 **1**。`reply_fact_mismatch` 指向回复第 3 行，`reply_columns` 指出 `Line` 列，引用 `S1#1->S2#1` 有效，但 88 与代码行 42 冲突。第二次只改正了行号，返回 **0** 和 `reply_verified`。两次操作都没有改写 `sample.md`。通过只说明表内事实吻合，根因、建议和分享权限仍需人工判断。
+
+想继续试验，可在修正后的表格末尾另起一行写一句推测。预期返回 **3**，表格以外的内容需要人工判断。参见[事实表、回复样例与核验边界](reply.zh-CN.md)。

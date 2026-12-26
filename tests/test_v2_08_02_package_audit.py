@@ -99,7 +99,9 @@ class PackageAuditTests(unittest.TestCase):
         )
         self.assertCountEqual(
             result.additional_successful_smoke_steps,
-            ("console-script", "bench-dev", "scan", "headless-tkinter-blocked"),
+            ("console-script", "bench-dev", "scan", "headless-tkinter-blocked",
+             "brief", "brief-audit", "brief-tamper-rejected", "reply", "reply-conflict-rejected",
+             "reply-prose-reviewed", "explain", "replay", "replay-mismatch-rejected"),
         )
         public = result.to_public_dict()
         self.assertEqual(public["additional_successful_smoke_steps"], list(result.additional_successful_smoke_steps))

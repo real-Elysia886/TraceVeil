@@ -1,6 +1,8 @@
 # TraceVeil V2 快速开始与冷启动复现指南
 
-> **状态声明**：当前仅在本地 Windows + Python 3.13 环境完成冷启动源码复现。Linux 与 macOS 尚未在本轮实机验证；独立第三方首次试用状态保持**待确认**。演示与回归仅使用包内公开合成数据，不联网、不读取真实日志或剪贴板。
+想先动手，可按[90 秒核对一份排障回复](90s-walkthrough.zh-CN.md)操作。Windows 试用包可直接按[桌面说明](trial.zh-CN.md)体验。自有日志的操作方式见[排障摘要与合成反例演示](handoff.zh-CN.md)和[核对事实表与引用](reply.zh-CN.md)。
+
+> 本机已在 Windows 和 WSL2 的 Ubuntu 24.04 环境用 Python 3.11 与 3.13 复现源码冷启动。尚未验证 macOS、本轮改动的远程 CI 或独立第三方首次试用。演示与回归仅使用包内公开合成数据，不联网、不读取真实日志或剪贴板。
 
 ## 1. 一条命令看懂“同样命中一条，为什么还是错的”
 
@@ -14,7 +16,7 @@ $env:PYTHONPATH = Join-Path $PWD 'src'
 py -3.13 -m traceveil demo
 ```
 
-### POSIX Shell（Linux / macOS，尚未实机验证）
+### POSIX Shell（Ubuntu 已在 WSL2 验证，macOS 未测）
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" python3 -m traceveil demo
@@ -38,7 +40,7 @@ py -3.13 -m traceveil demo --json
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $env:PYTHONPATH = Join-Path $PWD 'src'
-py -3.13 -m tools.coldstart .
+python -m tools.coldstart .
 py -3.13 -m unittest discover -s tests -p test_v2_01_03_compat.py -v
 ```
 
@@ -54,7 +56,7 @@ py -3.13 -m unittest discover -s tests -p test_v2_01_03_compat.py -v
 
 以下独立任务适合外部贡献者直接认领（每项均需附合成正反例与本地测试输出）：
 
-1. **Linux / macOS 冷启动实机复现**：在 Linux 或 macOS 上运行 `tools.coldstart` 并回报环境与结果。
+1. **独立 Linux / macOS 冷启动复现**：在 Linux 或 macOS 上运行 `tools.coldstart` 并回报环境与结果。
 2. **Windows / POSIX 路径与中文用户名回归**：补充更多边界路径与同名文件消歧合成测试。
 3. **Python 堆栈格式变体**：补充嵌套异常链、重复递归帧与不同编码下的纯合成堆栈样例。
 4. **独立首次体验观察**：按 [五人试用记录空表](trial-log-template.zh-CN.md) 使用合成案例完成 90 秒上手记录（由参与者本人自愿提供，去标识保存）。

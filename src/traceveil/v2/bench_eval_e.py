@@ -37,7 +37,7 @@ from .contracts import (
     Source,
     _validate_share_fields,
 )
-from .detect_entities import detect_entities_in_record, detect_entities_in_text
+from .detect_entities import detect_entities_in_record, detect_entities_in_text, is_request_identifier
 from .detect_secrets import detect_high_risk_in_text
 from .ingest import paste_input, read_sources
 from .service import prepare_candidate
@@ -818,11 +818,9 @@ def _request_identity_is_consistent(fields: Mapping[str, Any]) -> bool:
     if not present:
         return False
     canonical = fields.get("request")
-    if type(canonical) not in (str, int) or canonical == "":
+    if not is_request_identifier(canonical):
         return False
     for _name, value in present:
-        if type(value) not in (str, int) or value == "":
-            return False
         if type(value) is not type(canonical) or value != canonical:
             return False
     return True

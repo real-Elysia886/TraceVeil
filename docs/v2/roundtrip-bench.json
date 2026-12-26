@@ -1,0 +1,412 @@
+{
+  "format": "traceveil-roundtrip-bench-v1",
+  "cases_sha256": "649d071950b8f1558a76ec64206a54ea9b721a4988ff69d4bf50ee9ac4055d92",
+  "synthetic_only": true,
+  "model_calls": 0,
+  "summary": {
+    "cases": 56,
+    "mismatches": 0,
+    "not_reached": 0,
+    "wrong_decisions": 0,
+    "false_pass": 0,
+    "false_block": 0,
+    "pass": 12,
+    "fail": 26,
+    "error": 2,
+    "review": 16
+  },
+  "trials": [
+    {
+      "case": "five-sources",
+      "expected": 0,
+      "actual": 0,
+      "reason": "brief_verified",
+      "unmet": []
+    },
+    {
+      "case": "five-plain",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "five-reverse",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "five-inline",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "five-aligned",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "five-other-service",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_unknown_reference",
+      "unmet": []
+    },
+    {
+      "case": "five-echo",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_duplicate_reference",
+      "unmet": []
+    },
+    {
+      "case": "five-lost-retry",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_missing_reference",
+      "unmet": []
+    },
+    {
+      "case": "five-count-links",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_count_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "five-event-line",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_fact_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "five-other-query",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_status_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "five-notes",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_unverified_text",
+      "unmet": []
+    },
+    {
+      "case": "five-fence",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_unverified_text",
+      "unmet": []
+    },
+    {
+      "case": "two-tables",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_table_expected",
+      "unmet": []
+    },
+    {
+      "case": "no-table",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_table_expected",
+      "unmet": []
+    },
+    {
+      "case": "line-cap",
+      "expected": 2,
+      "actual": 2,
+      "reason": "reply_unreadable",
+      "unmet": []
+    },
+    {
+      "case": "byte-cap",
+      "expected": 2,
+      "actual": 2,
+      "reason": "reply_unreadable",
+      "unmet": []
+    },
+    {
+      "case": "gap-generate",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-clean-audit",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_placeholder_request_id",
+      "unmet": []
+    },
+    {
+      "case": "gap-clean-reply",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "gap-known-line-audit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_diagnostic_changed",
+      "unmet": []
+    },
+    {
+      "case": "gap-known-line-reply",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "gap-wrong-scope-audit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_link_conflict",
+      "unmet": []
+    },
+    {
+      "case": "gap-wrong-scope-reply",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "gap-self-link-audit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_link_conflict",
+      "unmet": []
+    },
+    {
+      "case": "gap-self-link-reply",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "gap-repeat-link-audit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_invalid_rows",
+      "unmet": []
+    },
+    {
+      "case": "gap-repeat-link-reply",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "gap-bad-row-audit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_invalid_rows",
+      "unmet": []
+    },
+    {
+      "case": "gap-bad-row-reply",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "intact-scope",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_answer_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "known-scope-gap",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_link_conflict",
+      "unmet": []
+    },
+    {
+      "case": "typed-valid",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "typed-swapped",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_unknown_reference",
+      "unmet": []
+    },
+    {
+      "case": "typed-inline-each",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "typed-boundary-lines",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "typed-boundary-row",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "typed-oversize-row",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_unknown_format",
+      "unmet": []
+    },
+    {
+      "case": "typed-oversize-cell",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_unknown_format",
+      "unmet": []
+    },
+    {
+      "case": "typed-whole-list-code",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_unknown_format",
+      "unmet": []
+    },
+    {
+      "case": "typed-gap-unchanged",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "typed-gap-mixed-types",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "typed-gap-bad-citation",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "typed-unknown-id",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "cause-chain",
+      "expected": 0,
+      "actual": 0,
+      "reason": "brief_verified",
+      "unmet": []
+    },
+    {
+      "case": "module-quoted",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "module-bom",
+      "expected": 0,
+      "actual": 0,
+      "reason": "reply_verified",
+      "unmet": []
+    },
+    {
+      "case": "module-missing-name",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_fact_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "module-other-source",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_unknown_reference",
+      "unmet": []
+    },
+    {
+      "case": "module-count",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_count_mismatch",
+      "unmet": []
+    },
+    {
+      "case": "module-prose",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_unverified_text",
+      "unmet": []
+    },
+    {
+      "case": "module-duplicate",
+      "expected": 1,
+      "actual": 1,
+      "reason": "reply_duplicate_reference",
+      "unmet": []
+    },
+    {
+      "case": "module-whole-list-code",
+      "expected": 3,
+      "actual": 3,
+      "reason": "reply_unknown_format",
+      "unmet": []
+    },
+    {
+      "case": "module-no-consent",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_module_not_approved",
+      "unmet": []
+    },
+    {
+      "case": "module-unavailable",
+      "expected": 3,
+      "actual": 3,
+      "reason": "brief_not_verified",
+      "unmet": []
+    },
+    {
+      "case": "module-edit",
+      "expected": 1,
+      "actual": 1,
+      "reason": "brief_not_verified",
+      "unmet": []
+    }
+  ]
+}

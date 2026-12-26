@@ -141,6 +141,21 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(full.exit_code, limited.exit_code)
         self.assertEqual(full.exit_code, none.exit_code)
 
+    def test_truncation_keeps_distinct_reasons_and_most_severe_issue(self):
+        sections = (make_section('privacy', SectionStatus.FAIL), make_section('utility', SectionStatus.REVIEW),
+                    make_section('coverage', SectionStatus.REVIEW))
+        noisy = [IssueRef('extra_field', 'coverage', 'review', 1, index) for index in range(1, 200)]
+        privacy = IssueRef('original_value_residual', 'privacy', 'fail', 2, 3)
+        gap = IssueRef('query_unmatched_request', 'utility', 'review', 1, 6)
+        issues = [*noisy, gap, privacy]
+        for order in (issues, issues[::-1]):
+            for budget, expected in ((1, (privacy,)), (3, (noisy[0], privacy, gap)),
+                                     (4, (*noisy[:2], privacy, gap))):
+                report = build_audit_report(*sections, METRICS, issues=order, max_issues=budget)
+                self.assertEqual(report.issues, expected)
+                self.assertEqual(report.issue_count, len(issues))
+                self.assertEqual(report.exit_code, ExitCode.FAIL)
+
     def test_uncovered_and_empty_evidence_findings_are_counted_once(self):
         for metrics, code in ((CoverageMetrics(0, 0, 0, 0, 0, 0), "no_evidence"),
                               (CoverageMetrics(1, 1, 1, 1, 2, 1), "uncovered_segments_present")):

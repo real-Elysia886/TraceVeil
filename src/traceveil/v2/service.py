@@ -25,12 +25,12 @@ from .adapter_terminal import parse_terminal_source
 from .adapter_traceback import parse_python_traceback
 from .candidate_parser import ParsedExternalCandidate, parse_external_candidate
 from .contracts import (
+    physical_lines,
     AuditReport,
     ContractError,
     CoverageMetrics,
     EnvelopeFormat,
     ExitCode,
-    FindingCategory,
     InputKind,
     IssueRef,
     LocalDiagnosticQuery,
@@ -44,9 +44,9 @@ from .contracts import (
     infer_source_profile,
     validate_source_batch,
 )
-from .detect_entities import detect_entities_in_text
-from .detect_secrets import ALL_HIGH_RISK_KEYS, detect_high_risk_in_text
+from .detect_secrets import ALL_HIGH_RISK_KEYS
 from .policy import ManualAnnotation
+from .query_guidance import HTTP_GAPS
 from .reporting import build_audit_report
 from .verify_privacy import verify_privacy_residuals
 from .verify_request import RequestVerificationResult, verify_request_correlation
@@ -103,7 +103,7 @@ def _scan_terminal_diagnostics_independently(
     ]
     source_offset = 0
 
-    for physical_line in source.raw_text.splitlines(keepends=True):
+    for physical_line in physical_lines(source.raw_text, keepends=True):
         line_text = physical_line.rstrip("\r\n")
         line_start = source_offset
         source_offset += len(physical_line)
@@ -304,6 +304,8 @@ class AuditOutcome:
     report: AuditReport
     parsed_candidate: ParsedExternalCandidate
     credential: ExternalAuditCredential | None = None
+    # Decisions must not depend on the public report's issue display budget.
+    source_gap: IssueRef | None = None
 
     @property
     def exit_code(self) -> int:
@@ -451,29 +453,6 @@ def _inspect_sources_independently(
                 if record.kind is RecordKind.UNCOVERED_SEGMENT:
                     inspection.terminal_expected_removed.add(pos)
     return inspection
-
-
-def _extract_question_targets(
-    question: str,
-    *,
-    allowed_basenames: Collection[str],
-) -> list[tuple[str, FindingCategory]]:
-    if not question:
-        return []
-    targets: list[tuple[str, FindingCategory]] = []
-    for hit in detect_high_risk_in_text(question, source=1, record=1):
-        if hit.location.span is not None:
-            val = question[hit.location.span.start : hit.location.span.end]
-            if val.strip():
-                targets.append((val, hit.category))
-    for hit in detect_entities_in_text(
-        question, source=1, record=1, allowed_basenames=allowed_basenames
-    ):
-        if hit.location.span is not None:
-            val = question[hit.location.span.start : hit.location.span.end]
-            if val.strip():
-                targets.append((val, hit.category))
-    return targets
 
 
 def _verify_terminal_utility(
@@ -686,14 +665,13 @@ def audit_candidate(
         external_mapping=external_mapping,
     )
 
-    q_targets = _extract_question_targets(question, allowed_basenames=allowed_basenames)
     priv_res = verify_privacy_residuals(
         sources,
         parsed_cand,
         manual_annotations=manual_annotations,
         request_fields=config.request_fields,
         allowed_basenames=allowed_basenames,
-        extra_targets=q_targets,
+        question=question,
         allowed_missing_modules=(query.allowed_modules if query is not None and query.kind is QueryKind.MISSING_MODULE else ()),
         request_adapted=insp.request_adapted,
     )
@@ -739,7 +717,8 @@ def audit_candidate(
         report_format=report.format,
         evidence_source=evidence_source,
     )
-    return AuditOutcome(report=report, parsed_candidate=parsed_cand, credential=credential)
+    gap = next((issue for issue in utility.issues if issue.code in HTTP_GAPS), None)
+    return AuditOutcome(report=report, parsed_candidate=parsed_cand, credential=credential, source_gap=gap)
 
 
 def _diagnostic_only_report(

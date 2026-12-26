@@ -272,7 +272,9 @@ def run_real_window_smoke(
         probe = Path(probe_raw)
         temp_probe_dir = probe / "tmp_probe"
         temp_probe_dir.mkdir(parents=True, exist_ok=True)
-        out_report = Path(report_path).resolve() if report_path is not None else (probe / "smoke_report.json")
+        out_report = Path(report_path).absolute() if report_path is not None else (probe / "smoke_report.json")
+        if out_report.exists() or out_report.is_symlink():
+            raise ValueError("desktop_report_exists")
 
         env = build_environment(isolated=True)
         env["TEMP"] = str(temp_probe_dir)
@@ -315,6 +317,19 @@ def run_real_window_smoke(
             and smoke_data.get("tk_window_created") is True
             and smoke_data.get("demo_loaded_offline") is True
             and smoke_data.get("preview_populated") is True
+            and smoke_data.get("brief_roundtrip_verified") is True
+            and smoke_data.get("brief_tamper_rejected") is True
+            and smoke_data.get("reply_verified") is True
+            and smoke_data.get("wrong_reply_located") is True
+            and smoke_data.get("wrong_cell_located") is True
+            and smoke_data.get("reply_edit_recovered") is True
+            and smoke_data.get("reply_format_recovered") is True
+            and smoke_data.get("duplicate_with_gap_rejected") is True
+            and smoke_data.get("encoded_imports_verified") is True
+            and smoke_data.get("evidence_recovery_verified") is True
+            and smoke_data.get("placeholder_recovery_verified") is True
+            and smoke_data.get("old_file_recheck_verified") is True
+            and smoke_data.get("dotted_import_verified") is True
             and smoke_data.get("revision_invalidation_verified") is True
             and smoke_data.get("clear_verified") is True
             and smoke_data.get("clipboard_reads") == 0

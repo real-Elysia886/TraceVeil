@@ -9,6 +9,7 @@ from importlib.resources import files
 import json
 
 from ..core import TraceVeilError, load_schema, verify
+from .detect_entities import is_request_identifier
 
 
 def _read_case_json(name, *, lines=False):
@@ -28,14 +29,10 @@ def load_case504(noid=False):
             _read_case_json(f"app{suffix}.jsonl", lines=True))
 
 
-def _request(value):
-    return type(value) in (str, int) and value != ""
-
-
 def query_504_matches(gateway_records, app_records):
     """Return a Counter of (G position, A position, event, line) answers.
 
-Only strictly typed, nonempty request identifiers join. Repeated records retain
+Only strictly typed, non-placeholder identifiers join. Repeated records retain
 their distinct physical positions and never disappear through set conversion.
 This function neither calls nor inspects any verification result.
 """
@@ -43,11 +40,11 @@ This function neither calls nor inspects any verification result.
     for g_index, gateway in enumerate(gateway_records, 1):
         request = gateway.get("request_id")
         status = gateway.get("status")
-        if type(status) is not int or status != 504 or not _request(request):
+        if type(status) is not int or status != 504 or not is_request_identifier(request):
             continue
         for a_index, app in enumerate(app_records, 1):
             other = app.get("req")
-            if not _request(other) or type(request) is not type(other) or request != other:
+            if type(request) is not type(other) or request != other:
                 continue
             event, line = app.get("event"), app.get("line")
             if type(event) is not str or not event or type(line) is not int or line < 1:
@@ -71,7 +68,7 @@ def build_comparison_candidates(gateway, app):
     if len(gateway) != 2 or len(app) != 2:
         raise TraceVeilError("invalid_demo_case")
     first, second = gateway[0].get("request_id"), gateway[1].get("request_id")
-    if not _request(first) or not _request(second) or first == second:
+    if not is_request_identifier(first) or not is_request_identifier(second) or first == second:
         raise TraceVeilError("invalid_demo_case")
     originals = ((type(first), first), (type(second), second))
     modes = {

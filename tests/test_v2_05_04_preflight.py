@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 
+from tools.manifest import PUBLIC_FILES
 from tools.preflight_check import (
     REQUIRED_LOCAL_ENTRYPOINTS,
     run_preflight_check,
@@ -31,12 +32,16 @@ def _make_clean_mini_copy(dst: Path) -> None:
     for extra in (
         "AGENTS.md",
         "LICENSE",
+        "ROADMAP.md",
+        *(path for path in PUBLIC_FILES if path.startswith("docs/v2/") and path.endswith(".json")),
     ):
         if (PROJECT / extra).exists():
             t = dst / extra
             t.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(PROJECT / extra, t)
-    for folder in ("examples", "schemas", "scripts", "tools", "src/traceveil/v2"):
+    # Development handoffs link directly to regression cases. Keep those real
+    # targets in the isolated tree so a stale test link still fails preflight.
+    for folder in ("examples", "schemas", "scripts", "tools", "tests", "src/traceveil/v2"):
         if (PROJECT / folder).is_dir():
             shutil.copytree(
                 PROJECT / folder,
@@ -51,6 +56,25 @@ def _make_clean_mini_copy(dst: Path) -> None:
 
 
 class V20504PreflightTests(unittest.TestCase):
+    def test_roadmap_and_handoff_test_links_are_checked_even_in_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_clean_mini_copy(root)
+            handoff = root / "docs/v2/fixture-handoff.md"
+            handoff.write_text("[Regression](../../tests/test_v2_05_04_preflight.py)", encoding="utf-8")
+            roadmap = root / "ROADMAP.md"
+            roadmap.write_text("[Handoff](docs/v2/fixture-handoff.md)", encoding="utf-8")
+
+            def status():
+                items = run_preflight_check(root, check_date="2026-12-16")["items"]
+                return next(item["status"] for item in items if item["check_id"] == "markdown_links")
+
+            self.assertEqual(status(), "pass")
+            (root / "tests/test_v2_05_04_preflight.py").unlink()
+            self.assertEqual(status(), "fail")
+            handoff.unlink()
+            self.assertEqual(status(), "fail")
+
     def test_v2_05_04_missing_readme_stale_version_broken_link_no_head_and_missing_receipts_never_mutate_git(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -64,6 +88,7 @@ class V20504PreflightTests(unittest.TestCase):
             self.assertEqual(by_id["readme"]["status"], "pass")
             self.assertEqual(by_id["version_consistency"]["status"], "pass")
             self.assertEqual(by_id["distribution_boundary"]["status"], "pass")
+            self.assertEqual(by_id["markdown_links"]["status"], "pass")
             self.assertEqual(by_id["git_head"]["status"], "pending_confirmation")
             self.assertEqual(by_id["git_remote"]["status"], "pending_confirmation")
             self.assertEqual(by_id["human_receipts"]["status"], "pending_confirmation")
@@ -123,6 +148,7 @@ class V20504PreflightTests(unittest.TestCase):
         by_id = {it["check_id"]: it for it in res["items"]}
         self.assertEqual(by_id["readme"]["status"], "pass")
         self.assertEqual(by_id["local_entrypoints"]["status"], "pass")
+        self.assertEqual(by_id["markdown_links"]["status"], "pass")
         self.assertEqual(by_id["version_consistency"]["status"], "pass")
         self.assertEqual(by_id["distribution_boundary"]["status"], "pass")
         self.assertEqual(by_id["human_receipts"]["status"], "pending_confirmation")

@@ -57,6 +57,66 @@ class V20206DetectEntitiesTests(unittest.TestCase):
             self.assertNotIn(forbidden, public_blob)
             self.assertNotIn(forbidden, repr(findings))
 
+    def test_unc_paths_remove_server_and_share_prefix(self):
+        text = (
+            r'unc="\\fileserver\engineering\Users\alice\service\worker.py" '
+            r'bare=\\backup\share\build\worker.py'
+        )
+        findings = detect_entities_in_text(text, allowed_basenames={"worker.py"})
+        prefixes = [f for f in findings if f.category is FindingCategory.PATH_PREFIX]
+        filenames = [f for f in findings if f.category is FindingCategory.FILENAME]
+
+        self.assertEqual(
+            [text[f.location.span.start : f.location.span.end] for f in prefixes],  # type: ignore[union-attr]
+            [r"\\fileserver\engineering\Users\alice\service" + "\\", r"\\backup\share\build" + "\\"],
+        )
+        self.assertEqual(
+            [text[f.location.span.start : f.location.span.end] for f in filenames],  # type: ignore[union-attr]
+            ["worker.py", "worker.py"],
+        )
+        self.assertTrue(all(f.suggested_action is PolicyAction.REMOVE for f in prefixes))
+        self.assertTrue(all(f.suggested_action is PolicyAction.KEEP for f in filenames))
+        public_blob = json.dumps([f.to_public_dict() for f in findings], ensure_ascii=False)
+        for forbidden in ("fileserver", "engineering", "alice", "backup", "share", "build"):
+            self.assertNotIn(forbidden, public_blob)
+            self.assertNotIn(forbidden, repr(findings))
+
+    def test_json_escaped_unc_path_is_detected_inside_record(self):
+        for key in ("file", "message"):
+            for path in (r"\\fileserver\team share\Users\张伟\worker.py", r"\\?\UNC\fileserver\team\worker.py"):
+                with self.subTest(key=key, path=path):
+                    raw = json.dumps({key: path}, ensure_ascii=False)
+                    findings = detect_entities_in_record(json.loads(raw), raw)
+                    self.assertEqual(
+                        [(f.category, raw[f.location.span.start:f.location.span.end]) for f in findings],
+                        [
+                            (FindingCategory.PATH_PREFIX, json.dumps(path.removesuffix("worker.py"), ensure_ascii=False)[1:-1]),
+                            (FindingCategory.FILENAME, "worker.py"),
+                        ],
+                    )
+
+    def test_unc_root_is_private_even_if_share_name_is_an_allowed_basename(self):
+        text = r"\\fileserver\team"
+        hits = detect_entities_in_text(text, allowed_basenames={"team"})
+        self.assertEqual([hit.category for hit in hits], [FindingCategory.PATH_PREFIX])
+        self.assertEqual(hits[0].location.span.end, len(text))
+        self.assertIs(hits[0].suggested_action, PolicyAction.REMOVE)
+        for ordinary in (r"\\n\\t", r"\\word", r"\\", r"regex=\\d+", r"relative\\folder\\run"):
+            with self.subTest(ordinary=ordinary):
+                self.assertEqual(detect_entities_in_text(ordinary), ())
+
+    def test_unc_path_scope_is_stable_across_escapes_and_distinct_from_posix(self):
+        registry = _FileIdentityRegistry()
+        path = r"\\srv\projects\client.py"
+
+        def scope(text):
+            hits = detect_entities_in_text(text, file_registry=registry)
+            return next(hit.scope for hit in hits if hit.category is FindingCategory.FILENAME)
+
+        self.assertEqual(scope(path), scope(json.dumps(path)))
+        self.assertEqual(scope(path), scope(r"\\?\UNC\srv\projects\client.py"))
+        self.assertNotEqual(scope(path), scope("/srv/projects/client.py"))
+
     def test_v2_02_06_email_and_host_overlap_detected_cleanly(self):
         text = "notify alice@mail.internal.example via api.shop.internal"
         findings = detect_entities_in_text(text)

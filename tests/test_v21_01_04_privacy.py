@@ -119,6 +119,19 @@ def _external_candidate(extra: str = "") -> bytes:
 
 
 class V210104PrivacyTests(unittest.TestCase):
+    def test_email_and_request_id_with_the_same_spelling_keep_both_policies(self):
+        # A local mailbox has no FQDN that would separately trigger a host match.
+        address = "Support@Intranet"
+        sources = _http_sources(address, email=address)
+        for candidate, expected in (
+            (_external_candidate('"debug":"unrelated"'), SectionStatus.PASS),
+            (_external_candidate('"debug":"SUPPORT@intranet"'), SectionStatus.FAIL),
+            (_external_candidate(r'"debug":"SUPPORT\u0040intranet"'), SectionStatus.FAIL),
+        ):
+            result = audit_candidate(sources, candidate)
+            self.assertEqual(result.report.privacy.status, expected, result.report.to_public_dict())
+            self.assertNotIn(address, str(result.report.to_public_dict()))
+
     def test_external_unknown_fields_keep_numeric_privacy_values_visible(self):
         sources = _http_sources("abc-001", db_password=1947.28)
         for token in ("1947.28", "1.94728e3", "194728e-2"):

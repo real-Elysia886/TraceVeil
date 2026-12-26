@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from .contracts import (
+    physical_lines,
     IssueRef,
     Location,
     Record,
@@ -16,6 +17,7 @@ from .contracts import (
     Source,
     TextSpan,
 )
+from .detect_entities import canonical_file_path
 
 _TRACEBACK_HEADER = "Traceback (most recent call last):"
 _CONNECTORS = {
@@ -149,7 +151,7 @@ class _SourceLine:
 
 def _source_lines(text: str) -> Iterator[_SourceLine]:
     offset = 0
-    for number, raw in enumerate(text.splitlines(keepends=True), 1):
+    for number, raw in enumerate(physical_lines(text, keepends=True), 1):
         yield _SourceLine(number, offset, raw.rstrip("\r\n"))
         offset += len(raw)
 
@@ -223,7 +225,7 @@ class _TracebackRecords:
         snippet: _SourceLine | None,
     ) -> None:
         raw_path = match["path"]
-        path_key = raw_path.replace("\\\\", "/").replace("\\", "/")
+        path_key = canonical_file_path(raw_path)
         if path_key not in self.file_ids:
             self.file_ids[path_key] = f"FILE_{len(self.file_ids) + 1:02d}"
         previous = self.last_frame

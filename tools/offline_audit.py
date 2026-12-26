@@ -1,18 +1,9 @@
-"""Offline & zero-leak integration regression harness (V2-04-06).
+"""Regression probes for synthetic CLI runs and desktop controller output.
 
-Design invariants:
-- Runs full TraceVeil CLI chains (``demo``, ``scan``, ``prepare``, ``audit``)
-  and the desktop controller (``DesktopAppController``) inside isolated
-  temporary ``HOME``/``APPDATA``/``cwd`` directories using purely synthetic
-  markers.
-- Injects a Python ``sys.addaudithook`` + socket blocker shim in child
-  processes to block and record any outbound network attempt and detect any
-  read of unselected decoy files.
-- Audits every output channel (stdout, stderr, created files in HOME and cwd)
-  across normal, blocked, parse-error, user-cancel, and internal-exception
-  paths, verifying zero synthetic secret / path / mapping / traceback leaks
-  and zero residual files on failure paths.
-- Explicitly declares verifiable vs non-verifiable system boundaries.
+CLI runs use temporary working and profile directories and require CPython audit
+hook start and end records. Check selected network operations, decoy access,
+returned bytes and the final contents of the two directories. Desktop controller
+probes are in-process output and cancellation checks without a network monitor.
 """
 
 from __future__ import annotations
@@ -21,10 +12,11 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any, Collection, Sequence
+from typing import Any, Callable, Collection, Sequence
 
 from traceveil.v2.contracts import InputKind
 from traceveil.v2.desktop_app import DesktopAppController
@@ -41,10 +33,13 @@ SYSTEM_BOUNDARIES: dict[str, tuple[str, ...]] = {
         "os_kernel_or_packet_filter_network_capture_outside_python_runtime",
         "os_level_clipboard_history_daemons_or_cloud_sync_services",
         "native_extension_syscalls_bypassing_cpython_audit_hooks",
+        "desktop_controller_probes_do_not_measure_network_activity",
+        "temporary_changes_reversed_before_the_final_directory_check",
     ),
 }
 
 _HARNESS_GUARD_CODE = r'''
+import atexit
 import json
 import os
 import socket
@@ -52,39 +47,44 @@ import sys
 
 _LOG_PATH = os.environ.get("TRACEVEIL_AUDIT_EVENT_LOG", "")
 _DECOY_NAME = os.environ.get("TRACEVEIL_AUDIT_DECOY_NAME", "")
+_LOST = False
 
 
-def _record(kind, detail=""):
-    if not _LOG_PATH:
-        return
+def _record(kind):
+    global _LOST
     try:
         with open(_LOG_PATH, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"kind": kind, "detail": detail}) + "\n")
-    except Exception:
-        pass
+            fh.write(json.dumps({"kind": kind, "pid": os.getpid()}) + "\n")
+    except OSError:
+        _LOST = True
 
 
 def _audit_hook(event, args):
-    if event in ("socket.connect", "socket.getaddrinfo", "urllib.Request"):
-        _record("network", event)
+    if event == "traceveil.monitor.ready":
+        _record("ready")
+    elif event == "traceveil.monitor.done":
+        _record("lost" if _LOST else "done")
+    elif event == "subprocess.Popen":
+        _record("subprocess")
+    elif event in ("socket.connect", "socket.getaddrinfo", "urllib.Request", "socket.sendto",
+                   "socket.sendmsg", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo"):
+        _record("network")
         raise PermissionError("offline_network_blocked")
-    if event == "open" and args:
+    elif event == "open" and args:
         target = str(args[0])
-        if _DECOY_NAME and _DECOY_NAME in target:
-            _record("unselected_read", _DECOY_NAME)
-
-
-sys.addaudithook(_audit_hook)
-
-_orig_create_conn = socket.create_connection
+        if target != _LOG_PATH and _DECOY_NAME and _DECOY_NAME in target:
+            _record("unselected_read")
 
 
 def _blocked_connect(*_a, **_kw):
-    _record("network", "socket.create_connection")
+    _record("network")
     raise PermissionError("offline_network_blocked")
 
 
+sys.addaudithook(_audit_hook)
 socket.create_connection = _blocked_connect
+sys.audit("traceveil.monitor.ready")
+atexit.register(sys.audit, "traceveil.monitor.done")
 '''
 
 
@@ -101,11 +101,15 @@ class OfflineAuditResult:
     leaked_channels: tuple[str, ...]
     traceback_leaked: bool
     failure_reasons: tuple[str, ...]
+    monitor_verified: bool | None = None
+    report_verified: bool | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "scenario": self.scenario,
             "passed": self.passed,
+            "monitor_verified": self.monitor_verified,
+            "report_verified": self.report_verified,
             "exit_code": self.exit_code,
             "network_attempts": self.network_attempts,
             "unselected_reads": self.unselected_reads,
@@ -126,6 +130,64 @@ def _snapshot_tree(root: Path) -> set[str]:
     return files
 
 
+def _monitor_counts(path: Path) -> tuple[bool, int, int]:
+    """Check the entire observed process tree, including maintainer helper children."""
+    active: set[int] = set()
+    started = spawned = network = reads = 0
+    valid = True
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                event = json.loads(line)
+                if type(event) is not dict or set(event) != {"pid", "kind"}:
+                    return False, network, reads
+                pid, kind = event["pid"], event["kind"]
+                if type(pid) is not int or pid <= 0 or type(kind) is not str:
+                    return False, network, reads
+                if kind == "ready" and pid not in active:
+                    active.add(pid)
+                    started += 1
+                elif pid not in active:
+                    valid = False
+                elif kind == "done":
+                    active.remove(pid)
+                elif kind == "subprocess":
+                    spawned += 1
+                elif kind == "network":
+                    network += 1
+                elif kind == "unselected_read":
+                    reads += 1
+                else:
+                    valid = False
+    except (OSError, ValueError, RecursionError):
+        valid = False
+    return valid and not active and started == spawned + 1, network, reads
+
+
+def _inventory(root: Path) -> dict[str, bytes | None]:
+    """Only for small synthetic test trees. Skip symlinks and junctions."""
+    output: dict[str, bytes | None] = {}
+
+    def inspect(folder: Path) -> None:
+        for path in folder.iterdir():
+            key = path.relative_to(root).as_posix()
+            try:
+                meta = path.lstat()
+                if path.is_symlink() or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    output[key] = None
+                elif stat.S_ISDIR(meta.st_mode):
+                    inspect(path)
+                elif stat.S_ISREG(meta.st_mode) and meta.st_size <= 8 * 1024 * 1024:
+                    output[key] = path.read_bytes()
+                else:
+                    output[key] = None
+            except OSError:
+                output[key] = None
+
+    inspect(root)
+    return output
+
+
 def run_isolated_python_check(
     scenario: str,
     python_args: Sequence[str],
@@ -139,6 +201,7 @@ def run_isolated_python_check(
     expected_exit_codes: Collection[int] = (0,),
     input_bytes: bytes | None = None,
     timeout: int = 30,
+    validate_stdout: Callable[[bytes], bool] | None = None,
 ) -> OfflineAuditResult:
     """Run one Python subprocess under strict offline + isolated HOME/cwd auditing."""
     with tempfile.TemporaryDirectory() as harness_dir_str:
@@ -148,11 +211,12 @@ def run_isolated_python_check(
         (site_dir / "sitecustomize.py").write_text(_HARNESS_GUARD_CODE, encoding="utf-8")
         event_log = harness_dir / "events.jsonl"
 
-        before_cwd = _snapshot_tree(cwd)
-        before_home = _snapshot_tree(home)
+        before_cwd = _inventory(cwd)
+        before_home = _inventory(home)
 
         env = dict(os.environ)
-        env["PYTHONPATH"] = f"{site_dir}{os.pathsep}{project_src}"
+        env["PYTHONPATH"] = f"{site_dir}{os.pathsep}{project_src.resolve()}"
+        env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
@@ -174,49 +238,48 @@ def run_isolated_python_check(
             timeout=timeout,
         )
 
-        after_cwd = _snapshot_tree(cwd)
-        after_home = _snapshot_tree(home)
-
-        new_cwd = sorted(after_cwd - before_cwd)
-        new_home = sorted(after_home - before_home)
+        after_cwd = _inventory(cwd)
+        after_home = _inventory(home)
         allowed_set = set(allowed_new_cwd_files)
-        unexpected_cwd = [f"cwd:{p}" for p in new_cwd if p not in allowed_set]
-        unexpected_home = [f"home:{p}" for p in new_home]
-        unexpected_files = tuple(unexpected_cwd + unexpected_home)
-
-        network_attempts = 0
-        unselected_reads = 0
-        if event_log.exists():
-            for line in event_log.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                ev = json.loads(line)
-                if ev.get("kind") == "network":
-                    network_attempts += 1
-                elif ev.get("kind") == "unselected_read":
-                    unselected_reads += 1
-
-        stdout_text = proc.stdout.decode("utf-8", errors="replace")
-        stderr_text = proc.stderr.decode("utf-8", errors="replace")
-        leaked_channels: set[str] = set()
-        for sentinel in sentinels:
-            if not sentinel:
-                continue
-            if sentinel in stdout_text:
-                leaked_channels.add("stdout")
-            if sentinel in stderr_text:
-                leaked_channels.add("stderr")
-            for rel in new_cwd:
-                content = (cwd / rel).read_bytes().decode("utf-8", errors="replace")
-                if sentinel in content:
-                    leaked_channels.add("created_file")
-
-        traceback_leaked = (
-            "Traceback (most recent call last):" in stdout_text
-            or "Traceback (most recent call last):" in stderr_text
-        )
-
+        unexpected: list[str] = []
+        changed = unreadable = False
+        channels = [("stdout", proc.stdout), ("stderr", proc.stderr)]
+        for area, before, after in (("cwd", before_cwd, after_cwd), ("home", before_home, after_home)):
+            if before.keys() - after.keys():
+                changed = True
+            for rel, raw in after.items():
+                if raw is None:
+                    unreadable = True
+                if rel in before:
+                    if raw == before[rel]:
+                        continue
+                    changed = True
+                elif area == "home" or rel not in allowed_set:
+                    # Never echo paths, even if a marker was used as the filename.
+                    unexpected.append(area)
+                label = "home_file" if area == "home" else "created_file"
+                channels.extend(((label, raw or b""), ("file_name", rel.encode("utf-8", errors="replace"))))
+        unexpected_files = tuple(sorted(unexpected))
+        monitor_verified, network_attempts, unselected_reads = _monitor_counts(event_log)
+        report_verified = None
+        if validate_stdout is not None:
+            try:
+                report_verified = validate_stdout(proc.stdout) is True
+            except Exception:
+                report_verified = False
+        markers = {token.encode("utf-8") for token in sentinels if token}
+        markers.update(json.dumps(token, ensure_ascii=True)[1:-1].encode("ascii") for token in sentinels if token)
+        leaked_channels = {name for name, raw in channels if any(marker in raw for marker in markers)}
+        traceback_leaked = any(b"Traceback (most recent call last):" in raw for _, raw in channels)
         reasons: list[str] = []
+        if not monitor_verified:
+            reasons.append("monitor_unverified")
+        if report_verified is False:
+            reasons.append("report_mismatch")
+        if unreadable:
+            reasons.append("artifact_unverified")
+        if changed:
+            reasons.append("existing_file_changed")
         if proc.returncode not in expected_exit_codes:
             reasons.append("unexpected_exit_code")
         if network_attempts > 0:
@@ -232,6 +295,8 @@ def run_isolated_python_check(
 
         return OfflineAuditResult(
             scenario=scenario,
+            monitor_verified=monitor_verified,
+            report_verified=report_verified,
             passed=not reasons,
             exit_code=proc.returncode,
             network_attempts=network_attempts,

@@ -21,6 +21,7 @@ import re
 from typing import Any, Collection, Sequence
 
 from .contracts import (
+    physical_lines,
     FindingCategory,
     InputKind,
     IssueRef,
@@ -379,7 +380,7 @@ def _classify_text_block(
     dropped_lines: set[int] = set()
     if not in_question:
         source_offset = 0
-        for line_no, raw_line in enumerate(text.splitlines(keepends=True), 1):
+        for line_no, raw_line in enumerate(physical_lines(text, keepends=True), 1):
             line_text = raw_line.rstrip("\r\n")
             line_start = source_offset
             line_end = source_offset + len(line_text)
@@ -426,7 +427,7 @@ def _classify_text_block(
     # Walk physical lines preserving exact CRLF/LF offsets and classifying remaining tokens.
     offset = 0
     record_idx = 0
-    for line_no, raw_line in enumerate(text.splitlines(keepends=True), 1):
+    for line_no, raw_line in enumerate(physical_lines(text, keepends=True), 1):
         line_str = raw_line.rstrip("\r\n")
         line_start = offset
         line_end = offset + len(line_str)

@@ -4,13 +4,66 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](pyproject.toml)
 [![MIT License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**在本地脱敏故障日志，并独立核验最终分享文本是否保留了正确的排障线索。**
+**发给 AI 或维护者之前，核对脱敏日志还能否定位同一处故障。收到回复后，逐项核对引用和诊断字段。**
 
 TraceVeil 面向需要把报错、请求日志或 Python 堆栈发到 Issue、工单、外部分析工具或 AI 对话中的开发者与维护者。它识别凭据、路径和身份实体，生成可分享的 Markdown / JSONL，再从原始输入与最终字节重新核验隐私残留、请求关联和异常链。处理过程在本机完成，无遥测、无运行时网络请求，不自动读取剪贴板。
 
 V2 是当前功能阶段的名称；包版本仍为 **`0.1.0`**。项目使用 Python 3.11+ 标准库，`dependencies = []`。安装和构建工具需要单独准备，桌面界面需要 Tkinter。
 
-[English quickstart](docs/v2/quickstart.en.md) · [中文快速开始](docs/v2/getting-started.zh-CN.md) · [90 秒演示](docs/v2/90s-walkthrough.zh-CN.md) · [V2 开发计划与当前状态](docs/TraceVeil-v2-plan.zh-CN.md)
+[English quickstart](docs/v2/quickstart.en.md) · [中文快速开始](docs/v2/getting-started.zh-CN.md) · [当前路线图](ROADMAP.md) · [八组可复现实验](docs/v2/handoff-bench.zh-CN.md)
+
+日志字段分散在嵌套对象里，或者不同服务复用了相同的请求 ID 时，可以用 [`--layout` 选择字段和来源组](docs/v2/http-layout.zh-CN.md)。四文件示例同时覆盖重试、点分键和跨服务错联。
+
+**先判断日志能否回答问题。** 两份日志里的请求 ID 都是 `[REDACTED]`，不能据此判定同一请求。即使只读扫描没有发现隐私残留，关联核验也会提示补齐原文。查看[71 个固定用例和复跑方法](docs/v2/evidence-bench.zh-CN.md)。
+
+复验旧文件时，如果原文缺了请求 ID，程序会标明应补齐的位置。若另有可确认的行号冲突，两项会一起报告。查看[92 项旧文件复验](docs/v2/recheck-bench.zh-CN.md)和[三分钟演示与自动演练](docs/v2/defense-3min-script.zh-CN.md)。
+
+**一条日志缺了 ID，另一条引用却跨了服务。** 复验会同时标出可确认的冲突和待补的原文。用[一分钟示例和 56 项前后对照](docs/v2/roundtrip-bench.zh-CN.md)查看何时拦截、何时转人工。
+
+## 一分钟试用
+
+已有 Windows 试用包可按[随包说明](docs/v2/trial.zh-CN.md)直接打开桌面程序。命令行用户可从空目录开始[核对一份回复](docs/v2/90s-walkthrough.zh-CN.md)，先拦截错行，再确认更正。
+
+想先看“同样命中 1 条，为什么第 42 行变成了第 88 行”，可在源码仓库根目录运行下列命令，双击生成的 `traceveil-lab.html`。它只包含预先核验的合成示例和公开实验数据，可离线切换状态码、下载摘要、重放反例和核对四种模拟回复。详见[现场演示](docs/v2/handoff.zh-CN.md)。
+
+```powershell
+$env:PYTHONPATH = Join-Path $PWD 'src'
+python -m tools.handoff_lab --out traceveil-lab.html
+```
+
+安装后，或在仓库根目录设置下文的 `PYTHONPATH` 后，运行以下命令。无需联网、模型、密钥或真实日志。输出路径必须是新文件。
+
+```bash
+python -m traceveil brief --demo --out sample-504.md
+python -m traceveil audit --brief --demo --candidate sample-504.md
+```
+
+打开 `sample-504.md`，里面只有固定问题、位置说明和下表。终端上的 JSON 是本地核验结果。手工把文件中的代码行改成 88，保留 UTF-8 和 LF 换行，再跑第二条命令，核验应以退出码 1 拦截。
+
+| 请求记录 | 应用记录 | 事件 | 代码行 |
+| --- | --- | --- | ---: |
+| S1#1 | S2#1 | `TimeoutError` | 42 |
+
+`S1#1` 指第一份原始输入的第一行。原文、请求 ID、凭据、应用路径和日志消息均不写进摘要。分享前请确认事件名、行号和关联位置适合公开。工具不会自动发送内容。
+
+| 需要解决的问题 | 生成 | 用相同原文和条件复验 |
+| --- | --- | --- |
+| 仅需给出 HTTP 关联答案或已批准的 Python 缺包名 | `brief` | `audit --brief` |
+| 接收者要自行重做 HTTP 关联查询 | `disclose` | `audit --disclosure` |
+| 逐条核对完整脱敏记录、堆栈或第三方结果 | `prepare` 或本地已有候选 | `audit` |
+
+桌面用户可运行 `python -m traceveil.v2.desktop_bundle`，选择“加载 504 合成示例”后打开“AI / Issue 摘要”。[排障分享与错联复现实操](docs/v2/handoff.zh-CN.md) 介绍自有日志、授权范围、常见拦截和 `explain` / `replay`。Windows 日志含中文路径时可用“按编码打开”或 [`--source-encoding`](docs/v2/handoff.zh-CN.md#windows-日志和中文路径) 显式指定编码。
+
+## 收到回复后
+
+从源码仓库运行以下两条命令。第二条会指出模拟回复第 3 行的 `Line` 列与原文冲突，返回 1。换成 `verified.md` 可验证正确答案，换成 `extra-text.md` 可看到表内吻合但附加推测需人工判断。
+
+```bash
+python -m traceveil brief --demo --ask-table --out to-maintainer.md
+python -m traceveil audit --brief --demo --ask-table --candidate to-maintainer.md --reply examples/replies/wrong-line.md
+```
+
+桌面用户勾选“请对方按表回复”，点击“核对回复…”。[事实表约定与 93 份合成回复对照](docs/v2/reply.zh-CN.md)说明怎样核对事件、行号、请求数、导入名和逐条引用。核验只覆盖表内事实，根因和处理建议仍需人工判断。
 
 ## 为什么需要它
 
@@ -78,6 +131,8 @@ traceveil demo
 python -m traceveil scan src/traceveil/v2/data/case504/gateway.jsonl --kind request-jsonl
 python -m traceveil prepare --source src/traceveil/v2/data/case504/gateway.jsonl --source src/traceveil/v2/data/case504/app.jsonl --kind request-jsonl --format markdown --out share.md
 python -m traceveil audit --source src/traceveil/v2/data/case504/gateway.jsonl --source src/traceveil/v2/data/case504/app.jsonl --kind request-jsonl --candidate share.md --profile request
+python -m traceveil disclose --source src/traceveil/v2/data/case504/gateway.jsonl --source src/traceveil/v2/data/case504/app.jsonl --kind request-jsonl --status 504 --format jsonl --out witness.jsonl
+python -m traceveil audit --disclosure --source src/traceveil/v2/data/case504/gateway.jsonl --source src/traceveil/v2/data/case504/app.jsonl --kind request-jsonl --status 504 --candidate witness.jsonl
 ```
 
 上面的 `scan` 示例检测到原文风险，预期退出码为 `1`；这表示检测生效。`prepare` 和 `audit` 预期退出码均为 `0`。**分享内容写入 `share.md`，标准输出是诊断报告**；未指定 `--out` 时只输出报告。`--out` 仅在通过核验后独占创建新文件，拒绝覆盖已有文件；再次运行请更换输出名。
@@ -96,9 +151,14 @@ python -m traceveil audit --source traceback.txt --kind python-traceback --candi
 | 命令 | 用途 |
 | --- | --- |
 | `demo [--json]` | 离线 504 关联错配演示 |
+| `brief [--demo] [--source PATH] (--status N 或 --allow-module NAME) [--lang zh/en] [--out NEW_FILE]` | 生成面向 AI 对话或 Issue 的受限 Markdown。内置样例默认查询 504 |
+| `audit --brief (--demo 或 --source PATH) --candidate PATH ...` | 复查摘要中的每个位置和答案。语言、授权、状态码及输入顺序需与生成时一致 |
+| `explain --source PATH --status N --candidate PATH [--json] [--replay-out NEW_FILE]` | 定位完整候选的 HTTP 关联差异，满足条件时导出合成反例。退出码沿用完整核验结果 |
+| `replay FILE` | 仅使用合成反例，同时复验错联版和修正版。复现成功为 0 |
 | `scan [SOURCE] --kind KIND` | 扫描单个源；省略路径或用 `-` 从标准输入读取 |
 | `prepare [--source PATH] --kind KIND [--format FORMAT] [--out NEW_FILE]` | 生成并核验候选，支持 `markdown`（默认）和 `jsonl` |
 | `audit --source PATH --kind KIND --candidate PATH [--profile PROFILE]` | 独立核验最终候选 |
+| `audit --disclosure --source PATH --kind request-jsonl --status STATUS --candidate PATH [--question TEXT]` | 独立复验披露见证、查询答案和本地预期标题 |
 | `disclose --source PATH --kind request-jsonl --status STATUS [--format FORMAT] [--out NEW_FILE]` | 为 HTTP 状态查询生成并独立核验最小披露见证 |
 | `bench --suite dev` | 运行公开合成开发集 |
 | `verify BEFORE AFTER --schema SCHEMA` | 旧版 JSONL 字段契约与关联核验 |
@@ -107,6 +167,8 @@ python -m traceveil audit --source traceback.txt --kind python-traceback --candi
 `prepare` 省略 `--source` 时读取标准输入。`audit` 要求至少一个 `--source` 和一个 `--candidate`，只有一个输入可使用 `-`。`--kind` 可为全部来源指定同一类型，也可按 `--source` 顺序逐一指定。可选 `request-jsonl`、`python-traceback`、`terminal-text` 或 `unknown`，也接受下划线拼写。
 
 `prepare` 和 `audit` 使用相同的本地查询参数。排查 HTTP 状态时，在两条命令中都加 `--status 502`（范围 100–599）。排查 Python 缺包时，用 `--allow-module requests` 明确授权可保留的模块名，可重复指定。两类查询互斥。第三方候选的映射选项见 `python -m traceveil audit --help`。
+
+普通 `audit` 继续要求覆盖完整原始来源。`disclose` 会生成经过裁剪的请求见证，复验这种文件时必须显式加 `audit --disclosure`，并再次提供同一 HTTP 状态查询和本地 `--question`（如果生成时使用了问题标题）。披露查询对原文答案与候选答案共用 50,000 对关联预算，超过限制会拒绝放行。
 
 | 退出码 | `scan` / `prepare` / `audit` 的含义 |
 | --- | --- |
@@ -160,6 +222,8 @@ V2 主数据流为 `ingest` → `adapter_*` → `project` / `policy` → `render
 | `service.py` | 编排 `prepare` / `audit`，管理已验证快照和修订失效。 |
 | `reporting.py`, `report_contract.py`, `report_extensions.py` | 汇总分项结论，校验外部报告及扩展字段。 |
 | `disclosure.py` | 按请求关联选择 HTTP 查询所需的最少字段，并从原始来源核对结果。 |
+| `brief.py`、`brief_desktop.py` | 构造中英文固定格式摘要，独立复算答案，按修订版本控制桌面预览、复制和保存。 |
+| `diagnosis.py`、`replay.py` | 区分内容改变与位置错联，提取三条合成记录，并用对应原文和候选复核反例结构。 |
 | `safe_io.py` | 对已验证字节执行独占新建写入。 |
 | `case504_query.py`, `demo_sample.py`, `demo.py` | 建立合成 504 查询对照、生成固定演示候选并核对离线演示结果。 |
 | `desktop_proto.py`, `desktop_app.py`, `desktop_bundle.py` | 提供桌面适配器、控制器、Tk 界面和窗口冒烟检查。 |
@@ -233,7 +297,8 @@ python scripts/ci_local.py --full --summary-out ci-summary.json
 
 ## 当前边界
 
-- 所有现有基准均为合成实验室数据，尚无真实第三方用户采纳或真实外部脱敏工具实跑背书。
+- [公开对照](docs/v2/handoff-bench.zh-CN.md)在 8 组合成请求上实跑了 LogVeil 1.0.0 的默认与定制配置。尚无真实用户采纳或独立留出实验背书。不能由合成样例推断实际风险降低幅度或大模型回答质量。
+- `brief` 仅接受同一类型的输入。HTTP 事件须在内置或显式批准的标识符清单内，缺包名须逐个授权。最多 100 条答案，Markdown 要求 UTF-8 无 BOM、LF 和原始行序。状态查询只表达关联，不能证明故障根因。
 - V2 最多 5 个输入源，合计 2 MiB，每行 1 MiB，候选最多 8 MiB。旧版 `verify` 限制独立，见源码中的 CLI 常量。
 - 请求 JSONL 默认识别 `request_id` / `req`、`status`、`event`、`line`；任意 JSONL 或终端文本不保证具备同等排障语义覆盖。
 - `PASS` 仅覆盖已实现检测与明确输入的证据，不能证明通用匿名性、抗重识别、任意编码敏感信息清除或故障语义完全等价。
