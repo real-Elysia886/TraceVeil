@@ -1,0 +1,217 @@
+{
+  "confirmed_rows": [
+    [
+      "| S1#4 | `painter` |",
+      "| S1#11 | `gridfmt` |",
+      "| S2#4 | `painter` |"
+    ],
+    [
+      "| S1#4 | `painter` |",
+      "| S1#11 | `painter` |",
+      "| S2#4 | `gridfmt` |"
+    ],
+    [
+      "| S1#4 | `gridfmt` |",
+      "| S1#11 | `painter` |",
+      "| S2#4 | `painter` |"
+    ]
+  ],
+  "expected_sha256": "1dd1635130648a637275662e4391cb654723095213fc83c3427589fe7a3cdad7",
+  "script": "local CLI verification of independently enumerated exception coordinates",
+  "synthetic_only": true,
+  "trials": [
+    {
+      "actual": 0,
+      "case": "approved",
+      "expected": 0,
+      "id": 0,
+      "ok": true,
+      "reason": "reply_verified"
+    },
+    {
+      "actual": 1,
+      "case": "wrong-quantity",
+      "expected": 1,
+      "id": 0,
+      "ok": true,
+      "reason": "reply_count_mismatch"
+    },
+    {
+      "actual": 1,
+      "case": "wrong-name",
+      "expected": 1,
+      "id": 0,
+      "ok": true,
+      "reason": "reply_fact_mismatch"
+    },
+    {
+      "actual": 1,
+      "case": "unknown-ref",
+      "expected": 1,
+      "id": 0,
+      "ok": true,
+      "reason": "reply_unknown_reference"
+    },
+    {
+      "actual": 3,
+      "case": "guess",
+      "expected": 3,
+      "id": 0,
+      "ok": true,
+      "reason": "reply_unverified_text"
+    },
+    {
+      "actual": 3,
+      "case": "approval-lost",
+      "expected": 3,
+      "id": 0,
+      "ok": true,
+      "reason": "brief_not_verified"
+    },
+    {
+      "actual": 1,
+      "case": "duplicate",
+      "expected": 1,
+      "id": 0,
+      "ok": true,
+      "reason": "reply_duplicate_reference"
+    },
+    {
+      "actual": 3,
+      "case": "quoted-list",
+      "expected": 3,
+      "id": 0,
+      "ok": true,
+      "reason": "reply_unknown_format"
+    },
+    {
+      "actual": 0,
+      "case": "approved",
+      "expected": 0,
+      "id": 1,
+      "ok": true,
+      "reason": "reply_verified"
+    },
+    {
+      "actual": 1,
+      "case": "wrong-quantity",
+      "expected": 1,
+      "id": 1,
+      "ok": true,
+      "reason": "reply_count_mismatch"
+    },
+    {
+      "actual": 1,
+      "case": "wrong-name",
+      "expected": 1,
+      "id": 1,
+      "ok": true,
+      "reason": "reply_fact_mismatch"
+    },
+    {
+      "actual": 1,
+      "case": "unknown-ref",
+      "expected": 1,
+      "id": 1,
+      "ok": true,
+      "reason": "reply_unknown_reference"
+    },
+    {
+      "actual": 3,
+      "case": "guess",
+      "expected": 3,
+      "id": 1,
+      "ok": true,
+      "reason": "reply_unverified_text"
+    },
+    {
+      "actual": 3,
+      "case": "approval-lost",
+      "expected": 3,
+      "id": 1,
+      "ok": true,
+      "reason": "brief_not_verified"
+    },
+    {
+      "actual": 1,
+      "case": "duplicate",
+      "expected": 1,
+      "id": 1,
+      "ok": true,
+      "reason": "reply_duplicate_reference"
+    },
+    {
+      "actual": 3,
+      "case": "quoted-list",
+      "expected": 3,
+      "id": 1,
+      "ok": true,
+      "reason": "reply_unknown_format"
+    },
+    {
+      "actual": 0,
+      "case": "approved",
+      "expected": 0,
+      "id": 2,
+      "ok": true,
+      "reason": "reply_verified"
+    },
+    {
+      "actual": 1,
+      "case": "wrong-quantity",
+      "expected": 1,
+      "id": 2,
+      "ok": true,
+      "reason": "reply_count_mismatch"
+    },
+    {
+      "actual": 1,
+      "case": "wrong-name",
+      "expected": 1,
+      "id": 2,
+      "ok": true,
+      "reason": "reply_fact_mismatch"
+    },
+    {
+      "actual": 1,
+      "case": "unknown-ref",
+      "expected": 1,
+      "id": 2,
+      "ok": true,
+      "reason": "reply_unknown_reference"
+    },
+    {
+      "actual": 3,
+      "case": "guess",
+      "expected": 3,
+      "id": 2,
+      "ok": true,
+      "reason": "reply_unverified_text"
+    },
+    {
+      "actual": 3,
+      "case": "approval-lost",
+      "expected": 3,
+      "id": 2,
+      "ok": true,
+      "reason": "brief_not_verified"
+    },
+    {
+      "actual": 1,
+      "case": "duplicate",
+      "expected": 1,
+      "id": 2,
+      "ok": true,
+      "reason": "reply_duplicate_reference"
+    },
+    {
+      "actual": 3,
+      "case": "quoted-list",
+      "expected": 3,
+      "id": 2,
+      "ok": true,
+      "reason": "reply_unknown_format"
+    }
+  ],
+  "wheel_sha256": "76ccf3b828951fa73903cf7c15dc06445a5ed2b15db61b4f123b57524051dae2"
+}

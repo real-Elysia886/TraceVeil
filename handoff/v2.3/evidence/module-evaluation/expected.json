@@ -1,0 +1,203 @@
+[
+  {
+    "id": 0,
+    "logs": [
+      "Traceback (most recent call last):\r\n  File \"/demo/worker.py\", line 231, in load\r\n    import painter\r\nModuleNotFoundError: No module named 'painter'\r\n\r\nThe above exception was the direct cause of the following exception:\r\n\r\nTraceback (most recent call last):\r\n  File \"/demo/worker.py\", line 231, in load\r\n    import gridfmt\r\nModuleNotFoundError: No module named 'gridfmt'\r\n",
+      "Traceback (most recent call last):\n  File \"/demo/worker.py\", line 231, in load\n    import painter\nModuleNotFoundError: No module named 'painter'\n"
+    ],
+    "modules": [
+      "painter",
+      "gridfmt",
+      "painter"
+    ],
+    "rows": [
+      "| S1#4 | `painter` |",
+      "| S1#11 | `gridfmt` |",
+      "| S2#4 | `painter` |"
+    ],
+    "tests": [
+      [
+        "approved",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#11` |\n| painter | 2 | `S2#4`, `S1#4` |\n",
+        0,
+        "reply_verified"
+      ],
+      [
+        "wrong-quantity",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#11` |\n| painter | 1 | `S2#4`, `S1#4` |\n",
+        1,
+        "reply_count_mismatch"
+      ],
+      [
+        "wrong-name",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#11` |\n| otherlab | 2 | `S2#4`, `S1#4` |\n",
+        1,
+        "reply_fact_mismatch"
+      ],
+      [
+        "unknown-ref",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S4#123` |\n| painter | 2 | `S2#4`, `S1#4` |\n",
+        1,
+        "reply_unknown_reference"
+      ],
+      [
+        "guess",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#11` |\n| painter | 2 | `S2#4`, `S1#4` |\nOnly a guess.\n",
+        3,
+        "reply_unverified_text"
+      ],
+      [
+        "approval-lost",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#11` |\n| painter | 2 | `S2#4`, `S1#4` |\n",
+        3,
+        "brief_not_verified"
+      ],
+      [
+        "duplicate",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#11` |\n| painter | 2 | `S1#4`, `S1#4` |\n",
+        1,
+        "reply_duplicate_reference"
+      ],
+      [
+        "quoted-list",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#11` |\n| painter | 2 | `S2#4, S1#4` |\n",
+        3,
+        "reply_unknown_format"
+      ]
+    ]
+  },
+  {
+    "id": 1,
+    "logs": [
+      "Traceback (most recent call last):\r\n  File \"/demo/worker.py\", line 231, in load\r\n    import painter\r\nModuleNotFoundError: No module named 'painter'\r\n\r\nDuring handling of the above exception, another exception occurred:\r\n\r\nTraceback (most recent call last):\r\n  File \"/demo/worker.py\", line 231, in load\r\n    import painter\r\nModuleNotFoundError: No module named 'painter'\r\n",
+      "Traceback (most recent call last):\n  File \"/demo/worker.py\", line 231, in load\n    import gridfmt\nModuleNotFoundError: No module named 'gridfmt'\n"
+    ],
+    "modules": [
+      "painter",
+      "painter",
+      "gridfmt"
+    ],
+    "rows": [
+      "| S1#4 | `painter` |",
+      "| S1#11 | `painter` |",
+      "| S2#4 | `gridfmt` |"
+    ],
+    "tests": [
+      [
+        "approved",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S2#4` |\n| painter | 2 | `S1#11`, `S1#4` |\n",
+        0,
+        "reply_verified"
+      ],
+      [
+        "wrong-quantity",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S2#4` |\n| painter | 1 | `S1#11`, `S1#4` |\n",
+        1,
+        "reply_count_mismatch"
+      ],
+      [
+        "wrong-name",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S2#4` |\n| otherlab | 2 | `S1#11`, `S1#4` |\n",
+        1,
+        "reply_fact_mismatch"
+      ],
+      [
+        "unknown-ref",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S4#123` |\n| painter | 2 | `S1#11`, `S1#4` |\n",
+        1,
+        "reply_unknown_reference"
+      ],
+      [
+        "guess",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S2#4` |\n| painter | 2 | `S1#11`, `S1#4` |\nOnly a guess.\n",
+        3,
+        "reply_unverified_text"
+      ],
+      [
+        "approval-lost",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S2#4` |\n| painter | 2 | `S1#11`, `S1#4` |\n",
+        3,
+        "brief_not_verified"
+      ],
+      [
+        "duplicate",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S2#4` |\n| painter | 2 | `S1#4`, `S1#4` |\n",
+        1,
+        "reply_duplicate_reference"
+      ],
+      [
+        "quoted-list",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S2#4` |\n| painter | 2 | `S1#11, S1#4` |\n",
+        3,
+        "reply_unknown_format"
+      ]
+    ]
+  },
+  {
+    "id": 2,
+    "logs": [
+      "Traceback (most recent call last):\r\n  File \"/demo/worker.py\", line 231, in load\r\n    import gridfmt\r\nModuleNotFoundError: No module named 'gridfmt'\r\n\r\nThe above exception was the direct cause of the following exception:\r\n\r\nTraceback (most recent call last):\r\n  File \"/demo/worker.py\", line 231, in load\r\n    import painter\r\nModuleNotFoundError: No module named 'painter'\r\n",
+      "Traceback (most recent call last):\n  File \"/demo/worker.py\", line 231, in load\n    import painter\nModuleNotFoundError: No module named 'painter'\n"
+    ],
+    "modules": [
+      "gridfmt",
+      "painter",
+      "painter"
+    ],
+    "rows": [
+      "| S1#4 | `gridfmt` |",
+      "| S1#11 | `painter` |",
+      "| S2#4 | `painter` |"
+    ],
+    "tests": [
+      [
+        "approved",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#4` |\n| painter | 2 | `S2#4`, `S1#11` |\n",
+        0,
+        "reply_verified"
+      ],
+      [
+        "wrong-quantity",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#4` |\n| painter | 1 | `S2#4`, `S1#11` |\n",
+        1,
+        "reply_count_mismatch"
+      ],
+      [
+        "wrong-name",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#4` |\n| otherlab | 2 | `S2#4`, `S1#11` |\n",
+        1,
+        "reply_fact_mismatch"
+      ],
+      [
+        "unknown-ref",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S4#123` |\n| painter | 2 | `S2#4`, `S1#11` |\n",
+        1,
+        "reply_unknown_reference"
+      ],
+      [
+        "guess",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#4` |\n| painter | 2 | `S2#4`, `S1#11` |\nOnly a guess.\n",
+        3,
+        "reply_unverified_text"
+      ],
+      [
+        "approval-lost",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#4` |\n| painter | 2 | `S2#4`, `S1#11` |\n",
+        3,
+        "brief_not_verified"
+      ],
+      [
+        "duplicate",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#4` |\n| painter | 2 | `S1#11`, `S1#11` |\n",
+        1,
+        "reply_duplicate_reference"
+      ],
+      [
+        "quoted-list",
+        "| Module | Occurrences | Evidence |\n| --- | --- | --- |\n| `gridfmt` | `1` | `S1#4` |\n| painter | 2 | `S2#4, S1#11` |\n",
+        3,
+        "reply_unknown_format"
+      ]
+    ]
+  }
+]

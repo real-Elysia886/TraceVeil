@@ -1,0 +1,55 @@
+{
+  "format": "traceveil-v2-ci-summary-v1",
+  "version": 1,
+  "synthetic_only": true,
+  "passed": true,
+  "actual_platform": "Windows-10-10.0.26300-SP0 / Python 3.11.15",
+  "local_cell": null,
+  "verified_local_cells": [],
+  "unverified_cells": [
+    "ubuntu-latest:py3.11",
+    "ubuntu-latest:py3.13",
+    "windows-latest:py3.11",
+    "windows-latest:py3.13"
+  ],
+  "remote_ci_status": "unverified_not_triggered",
+  "steps": [
+    {
+      "step": "full_regression",
+      "tests_run": 969,
+      "tests_passed": 969,
+      "tests_failed": 0,
+      "tests_errors": 0,
+      "tests_skipped": 0,
+      "expected_failures": 0,
+      "unexpected_successes": 0,
+      "ok": true,
+      "returncode": 0,
+      "reason": "ok"
+    },
+    {
+      "step": "bundled_demo",
+      "ok": true,
+      "returncode": 0,
+      "reason": "ok"
+    },
+    {
+      "step": "v2_dev_bench",
+      "ok": true,
+      "returncode": 0,
+      "reason": "ok"
+    },
+    {
+      "step": "smoke_prepare",
+      "ok": true,
+      "returncode": 0,
+      "reason": "ok"
+    },
+    {
+      "step": "smoke_audit",
+      "ok": true,
+      "returncode": 0,
+      "reason": "ok"
+    }
+  ]
+}

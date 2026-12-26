@@ -1,0 +1,168 @@
+{
+  "format": "traceveil-v2-defense-rehearsal-v1",
+  "version": 1,
+  "synthetic_only": true,
+  "offline_verified": true,
+  "monitor_scope": "cpython_audit_hooks",
+  "passed": true,
+  "total_elapsed_seconds": 3.776,
+  "budget_seconds": 180.0,
+  "within_budget": true,
+  "external_adoption_status": "unverified",
+  "external_case_count": 0,
+  "contribution_boundary": {
+    "legacy_0_1_0_kernel": [
+      "ordered JSONL schema-driven verify/transform CLI (traceveil-audit-v1)",
+      "Aho-Corasick literal text residual scanner in core.py"
+    ],
+    "v2_new_capabilities": [
+      "offline 504 equal-count mismatch demo & clean-copy coldstart",
+      "question-specific handoff, final file recheck and citation-level reply verification",
+      "multi-format adapters (request JSONL, Python traceback, terminal text) & policy conflict engine",
+      "single-session ephemeral aliasing, finite projection, bounded Markdown/JSONL serializer",
+      "independent final-byte audit (privacy residuals, scoped request bijection, traceback chain, coverage guards)",
+      "immutable revision-bound VerifiedSnapshot, CLI scan/prepare/audit/bench, desktop Tk workbench, 120-case A-E benchmark"
+    ],
+    "currently_unverified": [
+      "Linux and macOS native execution & remote CI runs",
+      "official 40-case frozen release split (locked pending owner approval)",
+      "third-party external tool real run & external user two-week reuse adoption"
+    ]
+  },
+  "steps": [
+    {
+      "step": "beat1_demo",
+      "expected_exit": 0,
+      "expected_reason": "equal_count_wrong_link",
+      "actual_exit": 0,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 229.91
+    },
+    {
+      "step": "beat2_prepare",
+      "expected_exit": 0,
+      "expected_reason": "request_correlation_verified",
+      "actual_exit": 0,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 399.22
+    },
+    {
+      "step": "beat2_audit_clean",
+      "expected_exit": 0,
+      "expected_reason": "request_correlation_verified",
+      "actual_exit": 0,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 349.67
+    },
+    {
+      "step": "beat3_audit_line_mutation",
+      "expected_exit": 1,
+      "expected_reason": "diagnostic_field_mismatch",
+      "actual_exit": 1,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 327.85
+    },
+    {
+      "step": "beat4_audit_backfill_residual",
+      "expected_exit": 1,
+      "expected_reason": "original_value_residual",
+      "actual_exit": 1,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 314.25
+    },
+    {
+      "step": "beat5_audit_no_evidence_review",
+      "expected_exit": 3,
+      "expected_reason": "missing_source_record",
+      "actual_exit": 3,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 322.72
+    }
+  ],
+  "handoff_steps": [
+    {
+      "step": "brief_create",
+      "expected_exit": 0,
+      "expected_reason": "brief_verified",
+      "actual_exit": 0,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 308.7
+    },
+    {
+      "step": "wrong-line",
+      "expected_exit": 1,
+      "expected_reason": "reply_fact_mismatch",
+      "actual_exit": 1,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 353.76
+    },
+    {
+      "step": "verified",
+      "expected_exit": 0,
+      "expected_reason": "reply_verified",
+      "actual_exit": 0,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 395.28
+    },
+    {
+      "step": "extra-text",
+      "expected_exit": 3,
+      "expected_reason": "reply_unverified_text",
+      "actual_exit": 3,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 394.95
+    },
+    {
+      "step": "original-gap",
+      "expected_exit": 3,
+      "expected_reason": "brief_not_verified",
+      "actual_exit": 3,
+      "network_attempts": 0,
+      "monitor_verified": true,
+      "report_verified": true,
+      "passed": true,
+      "failure_reasons": [],
+      "elapsed_ms": 347.3
+    }
+  ]
+}

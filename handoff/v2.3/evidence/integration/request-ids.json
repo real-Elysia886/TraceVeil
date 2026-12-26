@@ -1,0 +1,170 @@
+{
+  "source_commit": "52f2e052ed41eb79a8ad84b47074516b435b529e",
+  "synthetic_only": true,
+  "metrics": [
+    "brief_exit",
+    "disclose_plan_exit",
+    "prepare_exit",
+    "brief_rows"
+  ],
+  "null_key_control": "Gateway uses integer zero. App rows use integer zero and string zero in that order.",
+  "controls": [
+    {
+      "earlier": {
+        "key": "-",
+        "actual": [
+          0,
+          0,
+          0,
+          2
+        ],
+        "expected": [
+          3,
+          3,
+          3,
+          0
+        ],
+        "rows": [
+          "| S1#1 | S2#1 | `TimeoutError` | 42 |",
+          "| S1#1 | S2#2 | `ValueError` | 88 |"
+        ],
+        "ok": false
+      },
+      "merged": {
+        "key": "-",
+        "actual": [
+          3,
+          3,
+          3,
+          0
+        ],
+        "expected": [
+          3,
+          3,
+          3,
+          0
+        ],
+        "rows": [],
+        "ok": true
+      }
+    },
+    {
+      "earlier": {
+        "key": "   ",
+        "actual": [
+          0,
+          0,
+          0,
+          2
+        ],
+        "expected": [
+          3,
+          3,
+          3,
+          0
+        ],
+        "rows": [
+          "| S1#1 | S2#1 | `TimeoutError` | 42 |",
+          "| S1#1 | S2#2 | `ValueError` | 88 |"
+        ],
+        "ok": false
+      },
+      "merged": {
+        "key": "   ",
+        "actual": [
+          3,
+          3,
+          3,
+          0
+        ],
+        "expected": [
+          3,
+          3,
+          3,
+          0
+        ],
+        "rows": [],
+        "ok": true
+      }
+    },
+    {
+      "earlier": {
+        "key": "[REDACTED]",
+        "actual": [
+          0,
+          0,
+          0,
+          2
+        ],
+        "expected": [
+          3,
+          3,
+          3,
+          0
+        ],
+        "rows": [
+          "| S1#1 | S2#1 | `TimeoutError` | 42 |",
+          "| S1#1 | S2#2 | `ValueError` | 88 |"
+        ],
+        "ok": false
+      },
+      "merged": {
+        "key": "[REDACTED]",
+        "actual": [
+          3,
+          3,
+          3,
+          0
+        ],
+        "expected": [
+          3,
+          3,
+          3,
+          0
+        ],
+        "rows": [],
+        "ok": true
+      }
+    },
+    {
+      "earlier": {
+        "key": null,
+        "actual": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "expected": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "rows": [
+          "| S1#1 | S2#1 | `TimeoutError` | 42 |"
+        ],
+        "ok": true
+      },
+      "merged": {
+        "key": null,
+        "actual": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "expected": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "rows": [
+          "| S1#1 | S2#1 | `TimeoutError` | 42 |"
+        ],
+        "ok": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "format": "traceveil-coldstart-v1",
+  "passed": true,
+  "environment": {
+    "os": "Windows",
+    "os_release": "11",
+    "machine": "AMD64",
+    "python_version": "3.13.2"
+  },
+  "verified_platforms": [
+    "Windows"
+  ],
+  "unverified_platforms": [
+    "Linux",
+    "macOS"
+  ],
+  "independent_third_party_trial_status": "pending_confirmation",
+  "checks": {
+    "module_origin": {
+      "passed": true,
+      "exit_code": 0
+    },
+    "demo_human": {
+      "passed": true,
+      "exit_code": 0
+    },
+    "demo_json": {
+      "passed": true,
+      "exit_code": 0
+    },
+    "compat_tests": {
+      "passed": true,
+      "exit_code": 0
+    },
+    "demo_tests": {
+      "passed": true,
+      "exit_code": 0
+    },
+    "v2_tasks_tool_tests": {
+      "passed": true,
+      "exit_code": 0
+    }
+  },
+  "copied_count": 275,
+  "excluded_entries": 12
+}

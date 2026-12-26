@@ -10,7 +10,7 @@ TraceVeil 面向需要把报错、请求日志或 Python 堆栈发到 Issue、�
 
 V2 是当前功能阶段的名称；包版本仍为 **`0.1.0`**。项目使用 Python 3.11+ 标准库，`dependencies = []`。安装和构建工具需要单独准备，桌面界面需要 Tkinter。
 
-[English quickstart](docs/v2/quickstart.en.md) · [中文快速开始](docs/v2/getting-started.zh-CN.md) · [当前路线图](ROADMAP.md) · [八组可复现实验](docs/v2/handoff-bench.zh-CN.md)
+[English quickstart](docs/v2/quickstart.en.md) · [中文快速开始](docs/v2/getting-started.zh-CN.md) · [当前路线图](ROADMAP.md) · [八组可复现实验](docs/v2/handoff-bench.zh-CN.md) · [2.3 开发交接与验收](https://github.com/real-Elysia886/TraceVeil/blob/feature/v2.3-minimum-disclosure/docs/v2/development-handoff-2026-12-25.zh-CN.md)
 
 日志字段分散在嵌套对象里，或者不同服务复用了相同的请求 ID 时，可以用 [`--layout` 选择字段和来源组](docs/v2/http-layout.zh-CN.md)。四文件示例同时覆盖重试、点分键和跨服务错联。
 
